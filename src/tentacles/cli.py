@@ -480,7 +480,33 @@ def _render_evolution(result, out: Console, when: TimeFmt) -> None:
                  'green' if line.startswith('+') else 'red' if line.startswith('-') else '')
         diff.append(line, style=style)
     out.print(diff)
+    if result.analysis is not None:
+        a = result.analysis
+        meta_bits = [f"batches={a.batch_count}"]
+        if a.reduce_rounds:
+            meta_bits.append(f"reduce_rounds={a.reduce_rounds}")
+        if a.links_considered:
+            meta_bits.append(
+                f"links={a.links_selected}/{a.links_considered} "
+                f"(fetched={a.links_fetched}, cached={a.links_cached}, failed={a.links_failed})"
+            )
+        out.print(Text("analysis: " + " · ".join(meta_bits), style="dim"))
+        if a.findings:
+            out.print(_table(
+                "Analysis findings",
+                ["dimension", "confidence", "pattern", "action", "feedback"],
+                [[f.dimension, f.confidence, f.pattern, f.action, ", ".join(str(i) for i in f.feedback_ids)]
+                 for f in a.findings],
+            ))
+        if a.unresolved:
+            out.print(_table(
+                "Unresolved / low-evidence feedback",
+                ["feedback", "reason"],
+                [[", ".join(str(i) for i in u.feedback_ids), u.reason] for u in a.unresolved],
+            ))
     out.print(Text(f"include: {', '.join(result.include)}\nexclude: {', '.join(result.exclude)}"))
+    if result.hard_exclude is not None:
+        out.print(Text(f"hard_exclude: {', '.join(result.hard_exclude)}"))
     out.print(_table("Proposed tags", ["tag", "description"],
                      [[tag.tag, tag.description] for tag in result.tags]))
 

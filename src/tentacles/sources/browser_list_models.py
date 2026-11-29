@@ -259,7 +259,7 @@ BROWSER_LIST_PRESETS: dict[BrowserListPresetName, BrowserListPreset] = {
         },
         actions=[],
         format={
-            'prefix_author_in_title': True,
+            'prefix_author_in_title': False,
             'prefix_metrics_in_title': True,
             'prepend_metadata_in_content': True,
         },

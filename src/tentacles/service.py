@@ -25,7 +25,7 @@ from tentacles.schemas import (
     TaskView, ModelView, Completion, ModelTest, TickOutcome, StorageArchive, StorageReindex, StorageStatus,
 )
 from tentacles.store import ItemQuery, RunErrorQuery, Store
-from tentacles.personas.manager import PersonaManager
+from tentacles.personas.manager import PersonaManager, _source_meta_map
 from tentacles.personas.models import FeedbackView, PersonaProposal, PersonaView
 from tentacles.pipelines.models import PipelineOutcome, ReportView, PipelineView
 from tentacles.scheduler import Scheduler
@@ -51,7 +51,15 @@ class TentaclesService:
         self.archive = ArchiveManager(config, store, clock=clock)
         self._model_http = HttpPool(transport)
         self.models = ModelRegistry(config.models, config.defaults, self._model_http, clock=clock)
-        self.personas = PersonaManager(store, self.models, clock, config.persona_update)
+        self.personas = PersonaManager(
+            store,
+            self.models,
+            clock,
+            config.persona_update,
+            http=self._model_http,
+            sources=_source_meta_map(config),
+            check_public_hosts=transport is None,
+        )
         try:
             self.scheduler = Scheduler(config, store, self.models, clock,
                                        transport=transport, imap_factory=imap_factory)

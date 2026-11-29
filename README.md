@@ -120,7 +120,7 @@ app:
 | `model` | 服务商侧真实模型 ID（必填） |
 | `base_url` | API 根路径（如本地 Ollama `http://localhost:11434/v1`）；禁止携带凭据、query 或 fragment |
 | `api_key` | 支持为空；仅实际发起调用时检查非空。本地无鉴权服务填任意非空占位值（如 `local`） |
-| `temperature` / `max_tokens` | `temperature` 可选 `0~2`；`max_tokens` 默认 `4096`（OpenAI 接口若在 `extra_body` 设了 `max_completion_tokens` 则省略 `max_tokens`） |
+| `temperature` / `max_tokens` / `context_window` | `temperature` 可选 `0~2`；`max_tokens` 默认 `4096`（OpenAI 接口若在 `extra_body` 设了 `max_completion_tokens` 则省略 `max_tokens`）；`context_window` 可选正整数，指定模型输入上下文窗口（供 Persona 演化分批归约计算预算） |
 | `timeout` / `retries` / `concurrency` | 默认超时 `60`s、重试 `2` 次；`decision` 并发 worker 上限默认 `8` |
 | `headers` | 可选自定义 HTTP 请求头字典；禁止覆盖 `authorization / x-api-key / host / content-length / content-type`，敏感头自动脱敏 |
 | `extra_body` | 合并进请求 JSON 的扩展参数；禁止覆盖 `model / messages / system / stream / state / questions` |
@@ -178,7 +178,7 @@ browser:
 - **通用源级字段**：`page_url`、`mode`（`script` \| `list`，默认 `script`）、`chrome_profile`、`max_items`（1–500，默认 25）、`timeout`（`script` 默认 `60`s，`list` 默认 `180`s）。
 - **`mode: script`（默认）**：可选 `task`（冷启动探索提示）、`script_path`、`on_detail_error`（仅控制冷启动失败：`record_and_skip` \| `fail_batch`）、`pi`（源级覆盖）。缺少脚本时走受控 `pi --mode rpc` 探索与提炼（轨迹写入 gitignored 的 `data/trajectories/`），重放异常/0 条时触发一次 `pi` 自愈（最多 2 候选）；脚本须通过 AST 静态门禁与真实试跑门禁才落盘，并按 `browser.pr` 在隔离 `git worktree` 中单文件提交并开/更新评审 PR（软降级不阻断采集；命中凭据扫描则中止推送）。
 - **`mode: list`（滚动列表与互动量预筛）**：零 LLM/脚本开销，适用于 X / Reddit 等虚拟列表无限滚动流（与 `script_path` / `task` / `pi` / `on_detail_error` / `sources distill` 互斥）：
-  - `preset`（可选）：内置站点模板 `reddit`（`shreddit-post` 选择器 + 作者与票数/评论前缀）或 `x-following`（自动切到「正在关注 / Following」Tab + 推文/引用推文/卡片与互动指标抽取）；显式配置的 `selectors` / `actions` / `format` 会叠加覆盖在 `preset` 之上。
+  - `preset`（可选）：内置站点模板 `reddit`（`shreddit-post` 选择器 + 票数/评论前缀，标题不加作者）或 `x-following`（自动切到「正在关注 / Following」Tab + 推文/引用推文/卡片与互动指标抽取）；显式配置的 `selectors` / `actions` / `format` 会叠加覆盖在 `preset` 之上。
   - `selectors`（未设 `preset` 时必填）：纯 DOM 选择器配置——`item`（卡片节点 CSS）、`link`（必填，支持多候选如 `a@data-url, a@href` 或 `css@attr` / `@attr`），以及 `title`、`content`、`summary`（三者至少配其一；省略 `title` 时自动从正文首行派生；卡片内命中多个节点如引用转推时自动合并）、`author`、`date`、`comments_url`、`external_url`（存入 `meta.external_url`）、`media`（图片/视频/卡片媒体节点 CSS 列表）、`skip_if`（命中即跳过的广告/置顶 CSS 列表）、`require`（卡片须匹配的 CSS 列表，如 `["time"]`）、`metrics`（`votes` / `likes` / `comments` / `reposts` / `views` 选择器，自动解析 `K/M/B`、`万/亿` 与 `aria-label` 非负数字写入 `meta.metrics`）。
   - `actions`（可选）：扫描前的前置页面点击动作列表（如切换时间流 Tab：`{selector, has_text, nth, wait_ms}`；显式设 `[]` 可关闭预设动作）。
   - `format`（可选）：存储于 `meta.display_format`，在展示视图（CLI / Web API）与下游语义过滤/报告 Prompt 渲染边界动态拼装 `prefix_author_in_title`、`prefix_metrics_in_title`（`作者 | 互动数字 | 真实标题`）与 `prepend_metadata_in_content`（`[Author: ... | Published: ... | Metrics: ...]`），而热库 `items` 表始终保存纯净语义标题与正文，不污染跨源去重、FTS5 索引与 `update_existing` 修订号。
@@ -200,6 +200,15 @@ persona_update:
   feedback_window: 30d       # 演化采纳最近多久的反馈
   max_feedback: 100          # 单次演化最多附带反馈条数（1~1000）
   max_profile_chars: 12000   # 画像文本上限（最高 50000）
+  context_window: 32000      # 模型未显式配置 context_window 时的演化分批上下文预算（token）
+  max_item_chars: 3000       # 单条反馈纳入分析的正文上限
+  fetch_links: true          # 是否用 LLM 为每条反馈挑选 0~3 个关键 URL 并通过 HTTP 补抓（SSRF 防护 + SQLite 缓存）
+  max_urls_per_item: 3       # 每条最多挑选的关键 URL 数（0~3）
+  max_link_fetches: 30       # 单次演化最多新抓取的网页数（命中缓存不计入）
+  max_link_chars: 3000       # 单个补抓网页纳入分析的文本上限
+  link_cache_ttl: 7d         # SQLite `url_fetch_cache` 缓存有效期
+  link_fetch_timeout: 15     # 单链接 HTTP 抓取超时秒数
+  link_fetch_concurrency: 4  # 外链补抓并发数（1~16）
 
 personas:
   default:
@@ -211,6 +220,7 @@ personas:
 ```
 
 - **数据库是唯一权威来源**：`personas` 仅在数据库尚无同名 Persona 时作为 `v1 (source=seed)` 导入（不调用模型），后续改动请通过 Web **Personas** 页或 `tentacles persona` CLI 进行。
+- **原则驱动的深度演化（`persona evolve`）**：演化读取每条反馈的来源、互动指标、完整入库正文与候选链接；开启 `fetch_links` 时先由轻量模型选出每条 0–3 个关键 URL 并经 SQLite 缓存（`url_fetch_cache`）安全补抓；随后按上下文窗口自动分批做**对比归因与反例校验（Map → 递归 Reduce）**，最后结合当前画像与显式指令合成提案，并在 `PersonaProposal.analysis` 中返回可审查的分析维度、证据溯源与未采纳的弱证据说明。
 
 ### 级联过滤（`pipelines[].filters`）
 Pipeline 按 `window`（`COALESCE(updated_at, fetched_at)`）与 `max_items`（1–5000）拉取候选：

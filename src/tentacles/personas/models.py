@@ -164,11 +164,46 @@ class EvolutionContent(BaseModel):
         return values
 
 
+class EvolutionFinding(BaseModel):
+    """One distilled preference signal or contrastive boundary backed by feedback IDs."""
+
+    model_config = ConfigDict(extra='forbid')
+    dimension: str = Field(min_length=1, max_length=120)
+    pattern: str = Field(min_length=1, max_length=600)
+    action: str = Field(default='', max_length=400)
+    confidence: Literal['high', 'medium', 'low'] = 'medium'
+    feedback_ids: list[int] = Field(default_factory=list, max_length=200)
+
+
+class EvolutionUnresolved(BaseModel):
+    """Feedback held back from strong profile edits due to sparse evidence or ambiguity."""
+
+    model_config = ConfigDict(extra='forbid')
+    feedback_ids: list[int] = Field(default_factory=list, max_length=200)
+    reason: str = Field(min_length=1, max_length=400)
+
+
+class EvolutionAnalysis(BaseModel):
+    """Auditable reasoning trace for a PersonaProposal (optional for legacy proposals)."""
+
+    model_config = ConfigDict(extra='forbid')
+    findings: list[EvolutionFinding] = Field(default_factory=list, max_length=40)
+    unresolved: list[EvolutionUnresolved] = Field(default_factory=list, max_length=40)
+    batch_count: int = Field(default=1, ge=0, strict=True)
+    reduce_rounds: int = Field(default=0, ge=0, strict=True)
+    links_considered: int = Field(default=0, ge=0, strict=True)
+    links_selected: int = Field(default=0, ge=0, strict=True)
+    links_fetched: int = Field(default=0, ge=0, strict=True)
+    links_cached: int = Field(default=0, ge=0, strict=True)
+    links_failed: int = Field(default=0, ge=0, strict=True)
+
+
 class PersonaProposal(EvolutionContent):
     name: str
     base_version: int = Field(ge=1, strict=True)
     diff: str
     feedback_count: int = Field(ge=0, strict=True)
+    analysis: EvolutionAnalysis | None = None
 
 
 class PersonaUpdate(BaseModel):
@@ -176,10 +211,19 @@ class PersonaUpdate(BaseModel):
     feedback_window: str = '30d'
     max_feedback: int = Field(default=100, ge=1, le=1000, strict=True)
     max_profile_chars: int = Field(default=12000, ge=1, le=50000, strict=True)
+    context_window: int = Field(default=32000, ge=4000, le=2000000, strict=True)
+    max_item_chars: int = Field(default=3000, ge=200, le=20000, strict=True)
+    fetch_links: bool = True
+    max_urls_per_item: int = Field(default=3, ge=0, le=3, strict=True)
+    max_link_fetches: int = Field(default=30, ge=0, le=300, strict=True)
+    max_link_chars: int = Field(default=3000, ge=200, le=20000, strict=True)
+    link_cache_ttl: str = '7d'
+    link_fetch_timeout: float = Field(default=15.0, gt=0, le=120.0, allow_inf_nan=False)
+    link_fetch_concurrency: int = Field(default=4, ge=1, le=16, strict=True)
 
-    @field_validator('feedback_window')
+    @field_validator('feedback_window', 'link_cache_ttl')
     @classmethod
     def _window(cls, value: str) -> str:
         if parse_duration(value).total_seconds() <= 0:
-            raise ValueError('feedback window must be positive')
+            raise ValueError('duration must be positive')
         return value.strip()

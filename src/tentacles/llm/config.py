@@ -32,6 +32,7 @@ class ModelSpec(BaseModel):
     api_key: SecretStr = Field(default_factory=lambda: SecretStr(''))
     temperature: float | None = Field(default=None, ge=0, le=2, allow_inf_nan=False)
     max_tokens: int = Field(default=4096, gt=0)
+    context_window: int | None = Field(default=None, gt=0, strict=True)
     timeout: float = Field(default=60, gt=0, allow_inf_nan=False)
     retries: int = Field(default=2, ge=0)
     concurrency: int = Field(default=8, gt=0)
