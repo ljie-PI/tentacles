@@ -31,6 +31,43 @@ from tentacles.pipelines.report_path import new_report_location
 log = logging.getLogger(__name__)
 
 
+URL_CACHE_MAX_TITLE_CHARS = 500
+URL_CACHE_MAX_TEXT_CHARS = 20000
+URL_CACHE_MAX_CONTENT_TYPE_CHARS = 120
+URL_CACHE_MAX_ERROR_CHARS = 500
+UrlCacheStatus = Literal['ok', 'empty', 'error']
+
+
+@dataclass(frozen=True)
+class UrlCacheRecord:
+    """Typed record shared across URL fetchers and Store's `url_fetch_cache` table."""
+
+    normalized_url: str
+    url: str
+    final_url: str
+    status: UrlCacheStatus
+    http_status: int | None
+    content_type: str
+    title: str
+    text: str
+    error: str | None
+    fetched_at: datetime
+
+    def bounded(self) -> 'UrlCacheRecord':
+        return UrlCacheRecord(
+            normalized_url=self.normalized_url,
+            url=self.url.strip(),
+            final_url=self.final_url,
+            status=self.status,
+            http_status=self.http_status,
+            content_type=self.content_type[:URL_CACHE_MAX_CONTENT_TYPE_CHARS],
+            title=self.title[:URL_CACHE_MAX_TITLE_CHARS],
+            text=self.text[:URL_CACHE_MAX_TEXT_CHARS],
+            error=self.error[:URL_CACHE_MAX_ERROR_CHARS] if self.error is not None else None,
+            fetched_at=to_utc(self.fetched_at),
+        )
+
+
 @dataclass
 class SourceState:
     source_id: str
@@ -420,7 +457,24 @@ def _migrate_v19(conn: sqlite3.Connection) -> None:
                  " WHERE fingerprint != '' AND identity_policy = 'standard' AND kind != 'email'")
 
 
-MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [_migrate_v1, _migrate_v2, _migrate_v3, _migrate_v4, _migrate_v5, _migrate_v6, _migrate_v7, _migrate_v8, _migrate_v9, _migrate_v10, _migrate_v11, _migrate_v12, _migrate_v13, _migrate_v14, _migrate_v15, _migrate_v16, _migrate_v17, _migrate_v18, _migrate_v19]
+def _migrate_v20(conn: sqlite3.Connection) -> None:
+    # 轻量网页抓取缓存：Persona 演化按需补抓外链/原帖后复用，避免重复 dry-run 重复抓取。
+    conn.execute("""CREATE TABLE url_fetch_cache (
+        normalized_url TEXT PRIMARY KEY,
+        url TEXT NOT NULL,
+        final_url TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL CHECK (status IN ('ok', 'empty', 'error')),
+        http_status INTEGER,
+        content_type TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL DEFAULT '',
+        text TEXT NOT NULL DEFAULT '',
+        error TEXT,
+        fetched_at TEXT NOT NULL
+    )""")
+    conn.execute('CREATE INDEX idx_url_fetch_cache_time ON url_fetch_cache (fetched_at)')
+
+
+MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [_migrate_v1, _migrate_v2, _migrate_v3, _migrate_v4, _migrate_v5, _migrate_v6, _migrate_v7, _migrate_v8, _migrate_v9, _migrate_v10, _migrate_v11, _migrate_v12, _migrate_v13, _migrate_v14, _migrate_v15, _migrate_v16, _migrate_v17, _migrate_v18, _migrate_v19, _migrate_v20]
 
 _ITEM_COLUMNS = ("id, source_id, kind, external_id, url, page_url, title, author, summary, content,"
                  " content_truncated, published, fetched_at, fingerprint, meta, identity_policy,"
@@ -728,14 +782,108 @@ class Store:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT f.id, f.item_id, f.rating, substr(f.note, 1, 2000) AS note, f.created_at,"
-                " substr(i.title, 1, 500) AS title, substr(i.summary, 1, 2000) AS summary"
+                " i.source_id, i.kind, i.url, i.page_url, i.author, i.published,"
+                " substr(i.title, 1, 500) AS title, substr(i.summary, 1, 2000) AS summary,"
+                " substr(i.content, 1, 12000) AS content, i.content_truncated, i.meta"
                 " FROM feedback f JOIN items i ON i.id = f.item_id"
                 " WHERE f.persona = ? AND f.created_at >= ? AND f.created_at <= ?"
                 " AND f.created_at > COALESCE((SELECT created_at FROM persona_versions"
                 " WHERE name = ? AND source = 'llm' ORDER BY version DESC LIMIT 1), '')"
                 " ORDER BY f.created_at DESC, f.id DESC LIMIT ?",
                 (persona, to_iso(since), to_iso(until), persona, limit)).fetchall()
-        return [dict(row) for row in rows]
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            entry = dict(row)
+            raw_meta = entry.pop('meta', None)
+            try:
+                meta = json.loads(raw_meta) if isinstance(raw_meta, str) and raw_meta else {}
+            except ValueError:
+                meta = {}
+            entry['meta'] = meta if isinstance(meta, dict) else {}
+            entry['content_truncated'] = bool(entry.get('content_truncated'))
+            results.append(entry)
+        return results
+
+    # ---- url fetch cache ---------------------------------------------------
+
+    def get_url_cache(self, urls: Sequence[str], *, min_fetched_at: datetime | None = None) -> dict[str, UrlCacheRecord]:
+        """Read cached URL fetches keyed by normalized URL, filtering out expired rows."""
+        normalized = list(dict.fromkeys(normalize_url(url) for url in urls if url and url.strip()))
+        if not normalized:
+            return {}
+        cutoff = to_iso(min_fetched_at) if min_fetched_at is not None else None
+        found: dict[str, UrlCacheRecord] = {}
+        with self._lock:
+            for start in range(0, len(normalized), _RESOLVE_CHUNK):
+                chunk = normalized[start:start + _RESOLVE_CHUNK]
+                placeholders = ','.join('?' for _ in chunk)
+                sql = (
+                    'SELECT normalized_url, url, final_url, status, http_status, content_type,'
+                    ' title, text, error, fetched_at FROM url_fetch_cache'
+                    f' WHERE normalized_url IN ({placeholders})'
+                )
+                args: list[Any] = list(chunk)
+                if cutoff is not None:
+                    sql += ' AND fetched_at >= ?'
+                    args.append(cutoff)
+                for row in self._conn.execute(sql, args).fetchall():
+                    raw_status = row['status']
+                    status: UrlCacheStatus = (
+                        'ok' if raw_status == 'ok' else
+                        'empty' if raw_status == 'empty' else
+                        'error'
+                    )
+                    fetched = from_iso(row['fetched_at'])
+                    assert fetched is not None
+                    found[row['normalized_url']] = UrlCacheRecord(
+                        normalized_url=row['normalized_url'],
+                        url=row['url'],
+                        final_url=row['final_url'],
+                        status=status,
+                        http_status=row['http_status'],
+                        content_type=row['content_type'],
+                        title=row['title'],
+                        text=row['text'],
+                        error=row['error'],
+                        fetched_at=fetched,
+                    )
+        return found
+
+    def put_url_cache(self, entries: Sequence[UrlCacheRecord]) -> None:
+        """Upsert fetched URL records into the lightweight SQLite cache."""
+        if not entries:
+            return
+        rows = []
+        for raw in entries:
+            rec = raw.bounded()
+            if not rec.url:
+                continue
+            rows.append((
+                rec.normalized_url or normalize_url(rec.url),
+                rec.url,
+                rec.final_url,
+                rec.status,
+                rec.http_status,
+                rec.content_type,
+                rec.title,
+                rec.text,
+                rec.error,
+                to_iso(rec.fetched_at),
+            ))
+        if not rows:
+            return
+        with self._lock, self._conn:
+            self._conn.executemany(
+                'INSERT INTO url_fetch_cache'
+                ' (normalized_url, url, final_url, status, http_status, content_type, title, text, error, fetched_at)'
+                ' VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                ' ON CONFLICT(normalized_url) DO UPDATE SET'
+                ' url = excluded.url, final_url = excluded.final_url, status = excluded.status,'
+                ' http_status = excluded.http_status, content_type = excluded.content_type,'
+                ' title = excluded.title, text = excluded.text, error = excluded.error,'
+                ' fetched_at = excluded.fetched_at',
+                rows,
+            )
 
     # ---- versioned personas ------------------------------------------------
 

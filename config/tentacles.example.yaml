@@ -67,6 +67,15 @@ persona_update:
   feedback_window: 30d
   max_feedback: 100
   max_profile_chars: 12000
+  context_window: 32000      # 模型未单独配置 context_window 时的分批上下文预算（token）
+  max_item_chars: 3000       # 单条反馈纳入分析的正文上限
+  fetch_links: true          # 是否对正文过短或含外链的反馈条目用 LLM 挑选 0~3 个关键 URL 并 HTTP 补抓
+  max_urls_per_item: 3       # 每条最多挑选的关键 URL 数（0~3）
+  max_link_fetches: 30       # 单次演化最多发起的新网页抓取次数（命中 SQLite 缓存不计入）
+  max_link_chars: 3000       # 单个补抓网页纳入分析的文本上限
+  link_cache_ttl: 7d         # SQLite 网页抓取缓存有效期
+  link_fetch_timeout: 15     # 单链接 HTTP 抓取超时秒数
+  link_fetch_concurrency: 4  # 外链补抓并发数（1~16）
 
 # 只在数据库不存在同名 persona 时导入；之后修改这里不会覆盖已存版本。
 # profile 与 profile_file 二选一；文件路径相对本 YAML 所在目录。
@@ -286,14 +295,14 @@ sources:
     timeout: 420
     scroll: {max_scrolls: 30}
     prefilter: {min_likes: 20, min_reposts: 5, min_comments: 5, min_text_chars: 15, min_media_text_chars: 4}
-  - {id: reddit-agents-top, type: browser, mode: list, preset: reddit, name: "Reddit Agents (Top Today)", schedule: 4h, page_url: "https://www.reddit.com/user/ljie-pi/m/agents/top/", max_items: 50, timeout: 300, prefilter: {min_votes: 10, min_comments: 5}}
-  - {id: reddit-ai-top, type: browser, mode: list, preset: reddit, name: "Reddit AI (Top Today)", schedule: 4h, page_url: "https://www.reddit.com/user/ljie-pi/m/ai/top/", max_items: 50, timeout: 300, prefilter: {min_votes: 10, min_comments: 5}}
-  - {id: reddit-model-inference-top, type: browser, mode: list, preset: reddit, name: "Reddit Model Inference (Top Today)", schedule: 4h, page_url: "https://www.reddit.com/user/ljie-pi/m/model_inference/top/", max_items: 50, timeout: 300, prefilter: {min_votes: 10, min_comments: 5}}
-  - {id: reddit-llm-top, type: browser, mode: list, preset: reddit, name: "Reddit LLM (Top Today)", schedule: 4h, page_url: "https://www.reddit.com/user/ljie-pi/m/llm/top/", max_items: 50, timeout: 300, prefilter: {min_votes: 10, min_comments: 5}}
-  - {id: reddit-agents-week, type: browser, mode: list, preset: reddit, name: "Reddit Agents (Top Week)", schedule: '0 6 * * 0', page_url: "https://www.reddit.com/user/ljie-pi/m/agents/top/?t=week", max_items: 80, timeout: 300, prefilter: {min_votes: 50, min_comments: 15}}
-  - {id: reddit-ai-week, type: browser, mode: list, preset: reddit, name: "Reddit AI (Top Week)", schedule: '0 6 * * 0', page_url: "https://www.reddit.com/user/ljie-pi/m/ai/top/?t=week", max_items: 80, timeout: 300, prefilter: {min_votes: 50, min_comments: 15}}
-  - {id: reddit-model-inference-week, type: browser, mode: list, preset: reddit, name: "Reddit Model Inference (Top Week)", schedule: '0 6 * * 0', page_url: "https://www.reddit.com/user/ljie-pi/m/model_inference/top/?t=week", max_items: 80, timeout: 300, prefilter: {min_votes: 50, min_comments: 15}}
-  - {id: reddit-llm-week, type: browser, mode: list, preset: reddit, name: "Reddit LLM (Top Week)", schedule: '0 6 * * 0', page_url: "https://www.reddit.com/user/ljie-pi/m/llm/top/?t=week", max_items: 80, timeout: 300, prefilter: {min_votes: 50, min_comments: 15}}
+  - {id: reddit-agents-top, type: browser, mode: list, preset: reddit, name: "Reddit Agents (Top Today)", schedule: 4h, page_url: "https://www.reddit.com/user/ljie-pi/m/agents/top/", max_items: 50, timeout: 300, prefilter: {match: all, min_votes: 10, min_comments: 5}}
+  - {id: reddit-ai-top, type: browser, mode: list, preset: reddit, name: "Reddit AI (Top Today)", schedule: 4h, page_url: "https://www.reddit.com/user/ljie-pi/m/ai/top/", max_items: 50, timeout: 300, prefilter: {match: all, min_votes: 10, min_comments: 5}}
+  - {id: reddit-model-inference-top, type: browser, mode: list, preset: reddit, name: "Reddit Model Inference (Top Today)", schedule: 4h, page_url: "https://www.reddit.com/user/ljie-pi/m/model_inference/top/", max_items: 50, timeout: 300, prefilter: {match: all, min_votes: 10, min_comments: 5}}
+  - {id: reddit-llm-top, type: browser, mode: list, preset: reddit, name: "Reddit LLM (Top Today)", schedule: 4h, page_url: "https://www.reddit.com/user/ljie-pi/m/llm/top/", max_items: 50, timeout: 300, prefilter: {match: all, min_votes: 10, min_comments: 5}}
+  - {id: reddit-agents-week, type: browser, mode: list, preset: reddit, name: "Reddit Agents (Top Week)", schedule: '0 6 * * 0', page_url: "https://www.reddit.com/user/ljie-pi/m/agents/top/?t=week", max_items: 80, timeout: 300, prefilter: {match: all, min_votes: 50, min_comments: 15}}
+  - {id: reddit-ai-week, type: browser, mode: list, preset: reddit, name: "Reddit AI (Top Week)", schedule: '0 6 * * 0', page_url: "https://www.reddit.com/user/ljie-pi/m/ai/top/?t=week", max_items: 80, timeout: 300, prefilter: {match: all, min_votes: 50, min_comments: 15}}
+  - {id: reddit-model-inference-week, type: browser, mode: list, preset: reddit, name: "Reddit Model Inference (Top Week)", schedule: '0 6 * * 0', page_url: "https://www.reddit.com/user/ljie-pi/m/model_inference/top/?t=week", max_items: 80, timeout: 300, prefilter: {match: all, min_votes: 50, min_comments: 15}}
+  - {id: reddit-llm-week, type: browser, mode: list, preset: reddit, name: "Reddit LLM (Top Week)", schedule: '0 6 * * 0', page_url: "https://www.reddit.com/user/ljie-pi/m/llm/top/?t=week", max_items: 80, timeout: 300, prefilter: {match: all, min_votes: 50, min_comments: 15}}
 
 # tick 会先抓取、再只过滤、最后运行到期的 pipeline；模型调用可能产生费用。
 # 也可手动执行 pipelines filter/run ID；enabled: false 关闭自动执行。

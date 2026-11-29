@@ -36,7 +36,8 @@ from tentacles.sources.imap_client import ImapFactory, connect_imap
 class TentaclesService:
     def __init__(self, config: AppConfig, store: Store, *,
                  transport: httpx.AsyncBaseTransport | None = None,
-                 clock: Callable[[], datetime] = utcnow, imap_factory: ImapFactory = connect_imap):
+                 clock: Callable[[], datetime] = utcnow, imap_factory: ImapFactory = connect_imap,
+                 check_public_hosts: bool = True):
         try:
             errors = validate_config(config, {persona.name for persona in store.list_personas()})
             if errors:
@@ -51,7 +52,14 @@ class TentaclesService:
         self.archive = ArchiveManager(config, store, clock=clock)
         self._model_http = HttpPool(transport)
         self.models = ModelRegistry(config.models, config.defaults, self._model_http, clock=clock)
-        self.personas = PersonaManager(store, self.models, clock, config.persona_update)
+        self.personas = PersonaManager(
+            store,
+            self.models,
+            clock,
+            config,
+            http=self._model_http,
+            check_public_hosts=check_public_hosts,
+        )
         try:
             self.scheduler = Scheduler(config, store, self.models, clock,
                                        transport=transport, imap_factory=imap_factory)
@@ -67,11 +75,12 @@ class TentaclesService:
              transport: httpx.AsyncBaseTransport | None = None,
              env: Mapping[str, str] | None = None,
              clock: Callable[[], datetime] = utcnow, snapshot: bool = False,
-             imap_factory: ImapFactory = connect_imap) -> "TentaclesService":
+             imap_factory: ImapFactory = connect_imap,
+             check_public_hosts: bool = True) -> "TentaclesService":
         """Open normally, or isolate all initialization and writes in an in-memory snapshot."""
         config = load_config(config_path, env=env)
         return cls(config, Store(config.db_path, snapshot=snapshot), transport=transport, clock=clock,
-                   imap_factory=imap_factory)
+                   imap_factory=imap_factory, check_public_hosts=check_public_hosts)
 
     async def aclose(self) -> None:
         try:

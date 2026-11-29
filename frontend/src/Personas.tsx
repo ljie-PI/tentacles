@@ -31,7 +31,20 @@ function ProposalPreview({ base, proposal }: { base: Persona; proposal: PersonaP
   const newTags = new Set(proposal.tags.map(tag => tag.tag))
   const added = proposal.tags.filter(tag => !oldTags.has(tag.tag))
   const removed = (base.tags || []).filter(tag => !newTags.has(tag.tag))
-  return <section className="proposal-preview"><h3>演化提案预览</h3><p className="small muted">基于版本 {proposal.base_version} · 使用了 {proposal.feedback_count} 条反馈</p><p className="change-summary">{proposal.summary}</p>
+  const analysis = proposal.analysis
+  return <section className="proposal-preview"><h3>演化提案预览</h3>
+    <p className="small muted">基于版本 {proposal.base_version} · 使用了 {proposal.feedback_count} 条反馈{analysis ? <> · 分析 {analysis.batch_count} 批{analysis.reduce_rounds ? `（归约 ${analysis.reduce_rounds} 轮）` : ''}{analysis.links_considered ? ` · 补抓外链 ${analysis.links_fetched}（缓存 ${analysis.links_cached} / 选中 ${analysis.links_selected} / 失败 ${analysis.links_failed}）` : ''}</> : null}</p>
+    <p className="change-summary">{proposal.summary}</p>
+    {!!analysis?.findings?.length && <>
+      <h4>分析依据与区分维度</h4>
+      <div className="table-wrap"><table><thead><tr><th>维度 / 置信度</th><th>发现模式与边界</th><th>对画像的影响</th><th>反馈 ID</th></tr></thead><tbody>
+        {analysis.findings.map((finding, idx) => <tr key={idx}><td><strong>{finding.dimension}</strong><div className="small muted">{finding.confidence}</div></td><td>{finding.pattern}</td><td>{finding.action || '—'}</td><td className="small muted">{finding.feedback_ids?.join(', ') || '—'}</td></tr>)}
+      </tbody></table></div>
+    </>}
+    {!!analysis?.unresolved?.length && <>
+      <h4>未采纳 / 低证据反馈</h4>
+      <ul className="small muted">{analysis.unresolved.map((item, idx) => <li key={idx}>{item.feedback_ids?.length ? `#${item.feedback_ids.join(', #')}：` : ''}{item.reason}</li>)}</ul>
+    </>}
     <h4>Profile 逐行差异</h4><p className="small muted">＋ 新增 / − 删除</p>{changes ? <pre className="profile-diff">{changes.map((part, index) => <span key={index} className={part.added ? 'diff-added' : part.removed ? 'diff-removed' : ''}>{part.added ? '+ ' : part.removed ? '- ' : '  '}{part.value}</span>)}</pre> : <><Notice>差异过大，改为显示完整的旧画像和提案，避免阻塞页面。</Notice><div className="keyword-grid"><pre className="profile-text">{base.profile}</pre><pre className="profile-text">{proposal.profile}</pre></div></>}
     <h4>标签增减</h4><p className="small">新增：{added.map(tag => tag.tag).join('、') || '无'}<br />移除：{removed.map(tag => tag.tag).join('、') || '无'}</p><div className="tags">{proposal.tags.map(tag => <span className="tag" key={tag.tag} title={tag.description}>{tag.tag}</span>)}</div>
     <p className="small">提案包含关键词：{proposal.include.join('、') || '无'}<br />提案软排除：{proposal.exclude.join('、') || '无'}<br />提案硬排除：{(proposal.hard_exclude || []).join('、') || '无'}</p>

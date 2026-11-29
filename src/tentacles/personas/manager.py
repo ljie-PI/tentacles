@@ -15,7 +15,9 @@ from tentacles.errors import ConfigError, Conflict, NotFound, UpstreamError
 from tentacles.llm.registry import ModelRegistry
 from tentacles.llm.json import extract_json
 from tentacles.llm.types import UsageTotals
-from tentacles.personas.evolution import evolution_messages, make_proposal
+from tentacles.net import HttpPool
+from tentacles.personas.evidence import EnrichmentStats, SourceMeta, enrich_feedback_evidence
+from tentacles.personas.evolution import run_evolution_pipeline
 from tentacles.personas.tags import parse_tags, tag_messages
 from tentacles.personas.models import FeedbackView, PersonaEdit, PersonaProposal, PersonaSeed, PersonaUpdate, PersonaView, persona_name, keywords
 from tentacles.runs import RunLifecycle, RunOperation
@@ -26,6 +28,24 @@ from tentacles.timeutil import parse_duration, to_utc
 log = logging.getLogger(__name__)
 
 
+def _source_meta_map(config: AppConfig) -> dict[str, SourceMeta]:
+    result: dict[str, SourceMeta] = {}
+    for spec in config.sources:
+        opts = spec.options
+        raw_proxy = opts.get('proxy')
+        proxy = raw_proxy if isinstance(raw_proxy, str) else None
+        raw_preset = opts.get('preset')
+        preset = raw_preset if isinstance(raw_preset, str) else ''
+        result[spec.id] = SourceMeta(
+            source_id=spec.id,
+            kind=spec.type,
+            name=spec.name or spec.id,
+            preset=preset,
+            proxy=proxy,
+        )
+    return result
+
+
 def _expected_version(value: int | None) -> int | None:
     if value is not None and (type(value) is not int or not 0 <= value <= 2**63 - 1):
         raise ConfigError('expected persona version must be a nonnegative int64')
@@ -33,13 +53,21 @@ def _expected_version(value: int | None) -> int | None:
 
 
 class PersonaManager:
-    def __init__(self, store: Store, models: ModelRegistry, clock: Callable[[], datetime], update: PersonaUpdate):
-        self._store, self._models, self._clock, self._update = store, models, clock, update
+    def __init__(self, store: Store, models: ModelRegistry, clock: Callable[[], datetime],
+                 config: AppConfig, *,
+                 http: HttpPool | None = None,
+                 check_public_hosts: bool = True):
+        self._store, self._models, self._clock = store, models, clock
+        self._update = config.persona_update
+        self._sources = _source_meta_map(config)
+        self._http = http
+        self._check_public_hosts = check_public_hosts
         self._runs = RunLifecycle(store, clock)
 
     def reload_config(self, config: AppConfig, models: ModelRegistry) -> None:
         self._models = models
         self._update = config.persona_update
+        self._sources = _source_meta_map(config)
         self._runs.set_secrets(configured_secrets(config))
         self.seed(config)
 
@@ -157,16 +185,32 @@ class PersonaManager:
         async def prepare(edit: PersonaEdit, metrics: UsageTotals) -> None:
             nonlocal proposal
             model = self._models.resolve('persona')
-            system, messages = evolution_messages(current, instruction, feedback, self._update.max_profile_chars)
-
-            try:
-                result = await self._models.chat(model).complete(messages, system=system, on_completion=metrics.record)
-            except UpstreamError as exc:
-                raise UpstreamError(f'persona evolution failed ({type(exc).__name__}); persona unchanged') from None
-            try:
-                proposal = make_proposal(current, extract_json(result.text), len(feedback), self._update.max_profile_chars)
-            except ValueError:
-                raise UpstreamError('invalid persona evolution output; persona unchanged') from None
+            chat = self._models.chat(model)
+            context_window = chat.spec.context_window or self._update.context_window
+            enriched: list[dict[str, Any]] = []
+            enrichment_stats = EnrichmentStats()
+            if feedback:
+                enriched, enrichment_stats = await enrich_feedback_evidence(
+                    feedback,
+                    store=self._store,
+                    models=self._models,
+                    http=self._http,
+                    sources=self._sources,
+                    update=self._update,
+                    now=to_utc(self._clock()),
+                    metrics=metrics,
+                    check_public_hosts=self._check_public_hosts,
+                )
+            proposal = await run_evolution_pipeline(
+                chat,
+                current=current,
+                instruction=instruction,
+                enriched_feedback=enriched,
+                profile_limit=self._update.max_profile_chars,
+                context_window=context_window,
+                enrichment_stats=enrichment_stats,
+                metrics=metrics,
+            )
             self._proposal_edit(proposal, edit)
 
         if dry_run:
@@ -196,6 +240,15 @@ class PersonaManager:
         edit.hard_exclude_replace = proposal.hard_exclude
         edit.note = proposal.summary
         edit.run_stats['feedback_count'] = proposal.feedback_count
+        if proposal.analysis is not None:
+            edit.run_stats.update(
+                batch_count=proposal.analysis.batch_count,
+                reduce_rounds=proposal.analysis.reduce_rounds,
+                links_selected=proposal.analysis.links_selected,
+                links_fetched=proposal.analysis.links_fetched,
+                links_cached=proposal.analysis.links_cached,
+                links_failed=proposal.analysis.links_failed,
+            )
 
     async def _save(self, edit: PersonaEdit, *,
                     prepare: Callable[[PersonaEdit, UsageTotals], Awaitable[None]] | None = None) -> PersonaView:

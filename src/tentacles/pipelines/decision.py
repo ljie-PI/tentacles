@@ -9,7 +9,7 @@ from tentacles.llm.client import DecisionModel
 from tentacles.llm.decision_batch import DecisionBatchError, DecisionInput, decide_many, decide_packed
 from tentacles.llm.decision_protocol import MissingDecisionAnswers
 from tentacles.llm.registry import ModelRegistry
-from tentacles.llm.retry import ModelHTTPError, RequestGate
+from tentacles.llm.retry import ModelHTTPError, PAYLOAD_REFUSED_STATUSES, RequestGate
 from tentacles.models import Item, format_item_summary, format_item_title
 from tentacles.personas.models import InterestTag, PersonaView
 from tentacles.personas.render import render_persona
@@ -21,7 +21,7 @@ _RELEVANCE = 'Would this user want to read this item, according to the persona a
 _SCALE = ('Not interested', 'Slight interest', 'Relevant', 'Essential reading')
 _TAG_INSTRUCTIONS = 'Select one interest tag; prefer earlier tags on ties, or other.'
 # A packed payload the endpoint refuses as too large or as too many questions.
-_REFUSED_STATUSES = {400, 413}
+_REFUSED_STATUSES = PAYLOAD_REFUSED_STATUSES
 
 
 class _PackingRefused(Exception):

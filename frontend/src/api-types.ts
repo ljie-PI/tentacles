@@ -868,6 +868,84 @@ export interface components {
             tags?: string[];
         };
         /**
+         * EvolutionAnalysis
+         * @description Auditable reasoning trace for a PersonaProposal (optional for legacy proposals).
+         */
+        EvolutionAnalysis: {
+            /**
+             * Batch Count
+             * @default 1
+             */
+            batch_count: number;
+            /** Findings */
+            findings?: components["schemas"]["EvolutionFinding"][];
+            /**
+             * Links Cached
+             * @default 0
+             */
+            links_cached: number;
+            /**
+             * Links Considered
+             * @default 0
+             */
+            links_considered: number;
+            /**
+             * Links Failed
+             * @default 0
+             */
+            links_failed: number;
+            /**
+             * Links Fetched
+             * @default 0
+             */
+            links_fetched: number;
+            /**
+             * Links Selected
+             * @default 0
+             */
+            links_selected: number;
+            /**
+             * Reduce Rounds
+             * @default 0
+             */
+            reduce_rounds: number;
+            /** Unresolved */
+            unresolved?: components["schemas"]["EvolutionUnresolved"][];
+        };
+        /**
+         * EvolutionFinding
+         * @description One distilled preference signal or contrastive boundary backed by feedback IDs.
+         */
+        EvolutionFinding: {
+            /**
+             * Action
+             * @default
+             */
+            action: string;
+            /**
+             * Confidence
+             * @default medium
+             * @enum {string}
+             */
+            confidence: "high" | "medium" | "low";
+            /** Dimension */
+            dimension: string;
+            /** Feedback Ids */
+            feedback_ids?: number[];
+            /** Pattern */
+            pattern: string;
+        };
+        /**
+         * EvolutionUnresolved
+         * @description Feedback held back from strong profile edits due to sparse evidence or ambiguity.
+         */
+        EvolutionUnresolved: {
+            /** Feedback Ids */
+            feedback_ids?: number[];
+            /** Reason */
+            reason: string;
+        };
+        /**
          * FailedTargetRef
          * @description Pointer from an execution result to one persisted ledger row.
          */
@@ -1235,6 +1313,7 @@ export interface components {
         };
         /** PersonaProposal */
         PersonaProposal: {
+            analysis?: components["schemas"]["EvolutionAnalysis"] | null;
             /** Base Version */
             base_version: number;
             /** Diff */

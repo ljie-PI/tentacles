@@ -47,7 +47,7 @@ Tentacles 通过 `tentacles serve` 在同一服务进程内托管已构建的前
 | `GET /api/personas/current` | 查询参数 `name`（必填）、`version`（可选） |
 | `PATCH /api/personas` | 编辑或新建画像（必填 `name`、`expected_version`，`0` 表示新建；并发冲突返回 `409`） |
 | `GET /api/personas/history` | 查询参数 `name` 的全部历史版本列表 |
-| `POST /api/personas/evolve` | 生成只读演化预览提案 `PersonaProposal`（不写库，会调用模型） |
+| `POST /api/personas/evolve` | 生成只读演化预览提案 `PersonaProposal`（含 `analysis` 归因依据、批次数与外链缓存/抓取统计；不修改画像，会调用模型并按配置补抓关键外链至 `url_fetch_cache`） |
 | `POST /api/personas/apply` | 原子校验 `base_version` 并应用提案，返回新 `PersonaView` |
 | `POST /api/personas/rollback` | 复制历史版本 `version` 追加为新版本（需传 `expected_version`） |
 | `GET /api/pipelines` | `PipelineView[]`（含 `pending` 数与调度状态） |

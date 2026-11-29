@@ -62,13 +62,13 @@ Use when the user likes/dislikes specific items or gives a high-level instructio
 tentacles --json feedback <ITEM_ID> --like|--dislike --persona default --note "原因说明"
 tentacles --json items feedback <ITEM_ID> --persona default
 
-# Step 2: Generate read-only dry-run proposal (calls defaults.models.persona; never writes DB)
+# Step 2: Generate read-only dry-run proposal (enrich URLs + map-reduce analysis + synthesis; never writes Persona)
 tentacles --json persona evolve default \
   --instruction "提高对本地量化实测的优先级" \
   --expected-version 3 \
   --dry-run > proposal.json
 
-# Step 3: Inspect proposal.json (summary, profile, tags, include, exclude, hard_exclude), then apply atomically
+# Step 3: Inspect proposal.json (summary, analysis.findings/unresolved, profile, tags, include, exclude, hard_exclude), then apply atomically
 tentacles --json persona apply --proposal proposal.json
 ```
 
