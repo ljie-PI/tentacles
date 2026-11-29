@@ -74,6 +74,8 @@ persona_update:
   max_link_fetches: 30       # 单次演化最多发起的新网页抓取次数（命中 SQLite 缓存不计入）
   max_link_chars: 3000       # 单个补抓网页纳入分析的文本上限
   link_cache_ttl: 7d         # SQLite 网页抓取缓存有效期
+  link_fetch_timeout: 15     # 单链接 HTTP 抓取超时秒数
+  link_fetch_concurrency: 4  # 外链补抓并发数（1~16）
 
 # 只在数据库不存在同名 persona 时导入；之后修改这里不会覆盖已存版本。
 # profile 与 profile_file 二选一；文件路径相对本 YAML 所在目录。

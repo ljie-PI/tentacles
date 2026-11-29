@@ -53,12 +53,18 @@ def _expected_version(value: int | None) -> int | None:
 
 
 class PersonaManager:
-    def __init__(self, store: Store, models: ModelRegistry, clock: Callable[[], datetime], update: PersonaUpdate, *,
-                 http: HttpPool | None = None, sources: dict[str, SourceMeta] | None = None,
+    def __init__(self, store: Store, models: ModelRegistry, clock: Callable[[], datetime],
+                 config: AppConfig | PersonaUpdate, *,
+                 http: HttpPool | None = None,
                  check_public_hosts: bool = True):
-        self._store, self._models, self._clock, self._update = store, models, clock, update
+        self._store, self._models, self._clock = store, models, clock
+        if isinstance(config, AppConfig):
+            self._update = config.persona_update
+            self._sources = _source_meta_map(config)
+        else:
+            self._update = config
+            self._sources = {}
         self._http = http
-        self._sources: dict[str, SourceMeta] = dict(sources or {})
         self._check_public_hosts = check_public_hosts
         self._runs = RunLifecycle(store, clock)
 

@@ -8,12 +8,11 @@ from __future__ import annotations
 import json
 import logging
 import math
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from difflib import unified_diff
-from typing import Any
+from typing import Any, TypeVar
 
-from tentacles.errors import UpstreamError
+from tentacles.errors import ConfigError, UpstreamError
 from tentacles.llm.client import ChatModel
 from tentacles.llm.json import extract_json
 from tentacles.llm.retry import ModelHTTPError
@@ -31,11 +30,13 @@ from tentacles.text import truncate
 
 log = logging.getLogger(__name__)
 
-# Status codes that indicate the upstream rejected the payload size / context length.
-_CONTEXT_OVERFLOW_STATUSES = {400, 413}
-_CONTEXT_OVERFLOW_HINTS = (
-    'context', 'token', 'too long', 'maximum', 'length', 'exceed', 'limit', 'payload too large',
-)
+# Matches `pipelines/decision.py`: HTTP 400 and 413 are treated uniformly as payload-refused
+# signals eligible for halving/compaction retries.
+_REFUSED_STATUSES = {400, 413}
+_MIN_STAGE_OUTPUT_TOKENS = 512
+_MIN_VARIABLE_PAYLOAD_TOKENS = 400
+
+_T = TypeVar('_T')
 
 # ---- Principle-driven prompts (no concrete domain examples) -----------------
 
@@ -127,11 +128,7 @@ _SYNTHESIZE_SYSTEM = """你是用户 Persona 演化引擎。根据用户当前 P
 
 
 def estimate_tokens(text: str) -> int:
-    """Conservative token estimator for mixed CJK/ASCII text without external tokenizer deps.
-
-    CJK characters typically tokenize at ~1-1.5 tokens each; ASCII averages ~3-4 chars/token.
-    Using a slightly conservative ratio avoids under-estimating and hitting upstream limits.
-    """
+    """Conservative token estimator for mixed CJK/ASCII text without external tokenizer deps."""
     if not text:
         return 0
     cjk = sum(1 for ch in text if ord(ch) >= 0x2E80)
@@ -143,13 +140,58 @@ def estimate_json_tokens(value: Any) -> int:
     return estimate_tokens(json.dumps(value, ensure_ascii=False))
 
 
-def _is_context_overflow(exc: Exception) -> bool:
-    if not isinstance(exc, ModelHTTPError):
-        return False
-    if exc.status not in _CONTEXT_OVERFLOW_STATUSES:
-        return False
-    lowered = exc.message.casefold()
-    return exc.status == 413 or any(hint in lowered for hint in _CONTEXT_OVERFLOW_HINTS)
+def _is_payload_refused(exc: Exception) -> bool:
+    return isinstance(exc, ModelHTTPError) and exc.status in _REFUSED_STATUSES
+
+
+def _configured_output_limit(chat: ChatModel) -> int:
+    """Resolve the model's effective configured completion limit, including extra_body overrides."""
+    extra = chat.spec.extra_body
+    for key in ('max_completion_tokens', 'max_tokens'):
+        val = extra.get(key)
+        if type(val) is int and val > 0:
+            return val
+    return chat.spec.max_tokens
+
+
+def _stage_token_budgets(
+    context_window: int,
+    chat: ChatModel,
+    *,
+    system_prompt: str,
+    persona_ctx: dict[str, Any],
+    instruction: str,
+    require_variable_room: bool = True,
+) -> tuple[int, int]:
+    """Compute `(stage_max_output_tokens, variable_payload_budget)` without ever exceeding `context_window`.
+
+    Passes `stage_max_output_tokens` directly into `chat.complete(..., max_tokens=...)` so the
+    actual upstream request always agrees with the budget reservation. Raises `ConfigError`
+    when the fixed framing (system prompt + persona + instruction + minimum output) does not
+    fit in `context_window`.
+    """
+    fixed_tokens = (
+        estimate_tokens(system_prompt)
+        + estimate_json_tokens(persona_ctx)
+        + estimate_tokens(instruction)
+        + 160
+    )
+    # Apply a 10% safety margin for JSON structural overhead and tokenizer variance.
+    usable_total = int(context_window * 0.90)
+    configured_out = _configured_output_limit(chat)
+    desired_out = min(configured_out, max(context_window // 4, _MIN_STAGE_OUTPUT_TOKENS))
+    min_variable = _MIN_VARIABLE_PAYLOAD_TOKENS if require_variable_room else 64
+
+    if fixed_tokens + _MIN_STAGE_OUTPUT_TOKENS + min_variable > usable_total:
+        raise ConfigError(
+            f'persona evolution context_window ({context_window}) is too small for the current '
+            f'persona and instruction (~{fixed_tokens} input tokens)'
+        )
+
+    available_for_output = usable_total - fixed_tokens - min_variable
+    stage_max_tokens = min(desired_out, available_for_output)
+    variable_budget = usable_total - fixed_tokens - stage_max_tokens
+    return stage_max_tokens, variable_budget
 
 
 def _compact_persona_context(current: PersonaView) -> dict[str, Any]:
@@ -169,7 +211,6 @@ def _shrink_evidence_item(item: dict[str, Any], max_tokens: int) -> dict[str, An
     if estimate_json_tokens(item) <= max_tokens:
         return item
     copy = json.loads(json.dumps(item, ensure_ascii=False))
-    # First progressively shrink linked excerpts, then item body, then summary/note.
     for link_limit, body_limit in ((1200, 1500), (600, 900), (300, 500), (150, 250)):
         for doc in copy.get('linked_content', []):
             if isinstance(doc, dict) and isinstance(doc.get('excerpt'), str):
@@ -182,7 +223,6 @@ def _shrink_evidence_item(item: dict[str, Any], max_tokens: int) -> dict[str, An
                 item_obj['summary'] = truncate(item_obj['summary'], min(body_limit, 400))
         if estimate_json_tokens(copy) <= max_tokens:
             return copy
-    # Ultimate safety bound for extreme tiny budgets.
     copy['linked_content'] = [
         {'url': d.get('url', ''), 'status': d.get('status', '')}
         for d in copy.get('linked_content', []) if isinstance(d, dict)
@@ -191,6 +231,55 @@ def _shrink_evidence_item(item: dict[str, Any], max_tokens: int) -> dict[str, An
         copy['item']['content'] = truncate(str(copy['item'].get('content') or ''), 160)
         copy['item']['summary'] = truncate(str(copy['item'].get('summary') or ''), 160)
     copy['note'] = truncate(str(copy.get('note') or ''), 300)
+    return copy
+
+
+def _compact_analysis_report(report: dict[str, Any], max_tokens: int) -> dict[str, Any]:
+    """Proportionally compress verbose text inside an analysis report while keeping every finding's existence."""
+    if estimate_json_tokens(report) <= max_tokens:
+        return report
+    copy = json.loads(json.dumps(report, ensure_ascii=False))
+    for text_scale in (0.65, 0.45, 0.30, 0.20, 0.12):
+        for finding in copy.get('findings', []):
+            finding['pattern'] = truncate(finding.get('pattern', ''), max(40, int(600 * text_scale)))
+            finding['action'] = truncate(finding.get('action', ''), max(24, int(400 * text_scale)))
+        for pair in copy.get('contrastive_pairs', []):
+            pair['shared_context'] = truncate(pair.get('shared_context', ''), max(24, int(300 * text_scale)))
+            pair['distinguishing_factor'] = truncate(pair.get('distinguishing_factor', ''), max(32, int(600 * text_scale)))
+        for obs in copy.get('source_observations', []):
+            obs['observation'] = truncate(obs.get('observation', ''), max(32, int(500 * text_scale)))
+        for unres in copy.get('unresolved', []):
+            unres['reason'] = truncate(unres.get('reason', ''), max(24, int(400 * text_scale)))
+        if estimate_json_tokens(copy) <= max_tokens:
+            return copy
+    # If auxiliary sections still push over budget, compact verbose narrative fields once more
+    # while keeping findings & unresolved intact (their IDs and core patterns stay preserved).
+    copy['contrastive_pairs'] = [
+        {
+            'shared_context': truncate(p.get('shared_context', ''), 60),
+            'distinguishing_factor': truncate(p.get('distinguishing_factor', ''), 90),
+            'feedback_ids': p.get('feedback_ids', [])[:25],
+        }
+        for p in copy.get('contrastive_pairs', [])
+    ]
+    copy['source_observations'] = [
+        {
+            'source_scope': truncate(s.get('source_scope', ''), 50),
+            'observation': truncate(s.get('observation', ''), 80),
+            'feedback_ids': s.get('feedback_ids', [])[:25],
+        }
+        for s in copy.get('source_observations', [])
+    ]
+    if estimate_json_tokens(copy) <= max_tokens:
+        return copy
+    # Final fallback: drop auxiliary sections (already reflected in findings) and trim finding text further.
+    copy['contrastive_pairs'] = []
+    copy['source_observations'] = []
+    for finding in copy.get('findings', []):
+        finding['pattern'] = truncate(finding.get('pattern', ''), 80)
+        finding['action'] = truncate(finding.get('action', ''), 48)
+    for unres in copy.get('unresolved', []):
+        unres['reason'] = truncate(unres.get('reason', ''), 60)
     return copy
 
 
@@ -214,7 +303,7 @@ def pack_feedback_batches(
     """Pack enriched feedback items into token-bounded batches, keeping same-source samples together."""
     if not items:
         return []
-    safe_budget = max(budget_tokens, 600)
+    safe_budget = max(budget_tokens, _MIN_VARIABLE_PAYLOAD_TOKENS)
     ordered = _group_for_contrast(items)
     batches: list[list[dict[str, Any]]] = []
     current_batch: list[dict[str, Any]] = []
@@ -246,90 +335,109 @@ def _normalize_id_list(raw: Any, allowed: set[int] | None) -> list[int]:
     return result
 
 
+def _parse_section(
+    raw_list: Any,
+    *,
+    max_items: int,
+    required_fields: tuple[tuple[str, int], ...],
+    optional_fields: tuple[tuple[str, int], ...] = (),
+    allowed_ids: set[int] | None,
+    include_confidence: bool = False,
+) -> list[dict[str, Any]]:
+    """Shared sanitizer for findings / contrastive_pairs / source_observations / unresolved."""
+    if not isinstance(raw_list, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for entry in raw_list[:max_items]:
+        if not isinstance(entry, Mapping):
+            continue
+        item: dict[str, Any] = {}
+        missing_required = False
+        for key, limit in required_fields:
+            val = str(entry.get(key) or '').strip()
+            if not val:
+                missing_required = True
+                break
+            item[key] = truncate(val, limit)
+        if missing_required:
+            continue
+        for key, limit in optional_fields:
+            item[key] = truncate(str(entry.get(key) or '').strip(), limit)
+        if include_confidence:
+            conf = str(entry.get('confidence') or 'medium').strip().casefold()
+            item['confidence'] = conf if conf in {'high', 'medium', 'low'} else 'medium'
+        item['feedback_ids'] = _normalize_id_list(entry.get('feedback_ids'), allowed_ids)
+        out.append(item)
+    return out
+
+
 def _parse_analysis_payload(data: Any, allowed_ids: set[int] | None) -> dict[str, Any]:
     if not isinstance(data, Mapping):
         raise ValueError('analysis output must be a JSON object')
-    findings: list[dict[str, Any]] = []
-    raw_findings = data.get('findings')
-    if isinstance(raw_findings, list):
-        for entry in raw_findings[:40]:
-            if not isinstance(entry, Mapping):
-                continue
-            dim = str(entry.get('dimension') or '').strip()
-            pattern = str(entry.get('pattern') or '').strip()
-            if not dim or not pattern:
-                continue
-            action = str(entry.get('action') or '').strip()
-            conf = str(entry.get('confidence') or 'medium').strip().casefold()
-            if conf not in {'high', 'medium', 'low'}:
-                conf = 'medium'
-            findings.append({
-                'dimension': truncate(dim, 120),
-                'pattern': truncate(pattern, 600),
-                'action': truncate(action, 400),
-                'confidence': conf,
-                'feedback_ids': _normalize_id_list(entry.get('feedback_ids'), allowed_ids),
-            })
-
-    pairs: list[dict[str, Any]] = []
-    raw_pairs = data.get('contrastive_pairs')
-    if isinstance(raw_pairs, list):
-        for entry in raw_pairs[:30]:
-            if not isinstance(entry, Mapping):
-                continue
-            shared = str(entry.get('shared_context') or '').strip()
-            diff = str(entry.get('distinguishing_factor') or '').strip()
-            if not shared or not diff:
-                continue
-            pairs.append({
-                'shared_context': truncate(shared, 300),
-                'distinguishing_factor': truncate(diff, 600),
-                'feedback_ids': _normalize_id_list(entry.get('feedback_ids'), allowed_ids),
-            })
-
-    sources: list[dict[str, Any]] = []
-    raw_sources = data.get('source_observations')
-    if isinstance(raw_sources, list):
-        for entry in raw_sources[:30]:
-            if not isinstance(entry, Mapping):
-                continue
-            scope = str(entry.get('source_scope') or '').strip()
-            obs = str(entry.get('observation') or '').strip()
-            if not scope or not obs:
-                continue
-            sources.append({
-                'source_scope': truncate(scope, 200),
-                'observation': truncate(obs, 500),
-                'feedback_ids': _normalize_id_list(entry.get('feedback_ids'), allowed_ids),
-            })
-
-    unresolved: list[dict[str, Any]] = []
-    raw_unresolved = data.get('unresolved')
-    if isinstance(raw_unresolved, list):
-        for entry in raw_unresolved[:40]:
-            if not isinstance(entry, Mapping):
-                continue
-            reason = str(entry.get('reason') or '').strip()
-            if not reason:
-                continue
-            unresolved.append({
-                'feedback_ids': _normalize_id_list(entry.get('feedback_ids'), allowed_ids),
-                'reason': truncate(reason, 400),
-            })
-
     return {
-        'findings': findings,
-        'contrastive_pairs': pairs,
-        'source_observations': sources,
-        'unresolved': unresolved,
+        'findings': _parse_section(
+            data.get('findings'),
+            max_items=40,
+            required_fields=(('dimension', 120), ('pattern', 600)),
+            optional_fields=(('action', 400),),
+            allowed_ids=allowed_ids,
+            include_confidence=True,
+        ),
+        'contrastive_pairs': _parse_section(
+            data.get('contrastive_pairs'),
+            max_items=30,
+            required_fields=(('shared_context', 300), ('distinguishing_factor', 600)),
+            allowed_ids=allowed_ids,
+        ),
+        'source_observations': _parse_section(
+            data.get('source_observations'),
+            max_items=30,
+            required_fields=(('source_scope', 200), ('observation', 500)),
+            allowed_ids=allowed_ids,
+        ),
+        'unresolved': _parse_section(
+            data.get('unresolved'),
+            max_items=40,
+            required_fields=(('reason', 400),),
+            allowed_ids=allowed_ids,
+        ),
     }
 
 
-def _input_budget(context_window: int, max_output_tokens: int) -> int:
-    """Compute safe input token budget leaving headroom for completion output and framing."""
-    reserved_output = min(max(max_output_tokens, 1024), max(context_window // 4, 1024))
-    usable = int((context_window - reserved_output) * 0.82)
-    return max(usable, 2500)
+async def _halve_on_refused(
+    items: list[_T],
+    *,
+    min_split_size: int,
+    run_once: Callable[[list[_T]], Awaitable[list[dict[str, Any]]]],
+    compact_minimal: Callable[[list[_T]], list[_T] | None] | None = None,
+    stage_label: str,
+) -> list[dict[str, Any]]:
+    """Shared overflow-recovery driver: halve on HTTP 400/413, or compact when at minimal group size."""
+    try:
+        return await run_once(items)
+    except UpstreamError as exc:
+        if not _is_payload_refused(exc):
+            raise
+        if len(items) > min_split_size:
+            mid = len(items) // 2
+            log.info('persona %s group (%d items) refused (%s); splitting into %d + %d',
+                     stage_label, len(items), type(exc).__name__, mid, len(items) - mid)
+            left = await _halve_on_refused(
+                items[:mid], min_split_size=min_split_size, run_once=run_once,
+                compact_minimal=compact_minimal, stage_label=stage_label,
+            )
+            right = await _halve_on_refused(
+                items[mid:], min_split_size=min_split_size, run_once=run_once,
+                compact_minimal=compact_minimal, stage_label=stage_label,
+            )
+            return left + right
+        if compact_minimal is not None:
+            compacted = compact_minimal(items)
+            if compacted is not None and compacted != items:
+                log.info('persona %s minimal group (%d items) refused; retrying compacted payload',
+                         stage_label, len(items))
+                return await run_once(compacted)
+        raise
 
 
 async def _analyze_batch_adaptive(
@@ -339,52 +447,70 @@ async def _analyze_batch_adaptive(
     batch: list[dict[str, Any]],
     *,
     allowed_ids: set[int],
+    max_tokens: int,
     metrics: UsageTotals,
 ) -> list[dict[str, Any]]:
-    """Analyze one batch; automatically halve and retry if upstream rejects context length."""
-    payload = {
-        'persona': persona_ctx,
-        'instruction': instruction,
-        'feedback_batch': batch,
-    }
-    try:
+    async def run_once(subset: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        payload = {'persona': persona_ctx, 'instruction': instruction, 'feedback_batch': subset}
         result = await chat.complete(
             [{'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}],
             system=_BATCH_ANALYSIS_SYSTEM,
+            max_tokens=max_tokens,
             on_completion=metrics.record,
         )
-    except UpstreamError as exc:
-        if _is_context_overflow(exc) and len(batch) > 1:
-            mid = len(batch) // 2
-            log.info('persona analysis batch (%d items) overflowed context; splitting into %d + %d',
-                     len(batch), mid, len(batch) - mid)
-            left = await _analyze_batch_adaptive(
-                chat, persona_ctx, instruction, batch[:mid], allowed_ids=allowed_ids, metrics=metrics,
-            )
-            right = await _analyze_batch_adaptive(
-                chat, persona_ctx, instruction, batch[mid:], allowed_ids=allowed_ids, metrics=metrics,
-            )
-            return left + right
-        if _is_context_overflow(exc) and len(batch) == 1:
-            shrunk = _shrink_evidence_item(batch[0], 600)
-            if shrunk != batch[0]:
-                result = await chat.complete(
-                    [{'role': 'user', 'content': json.dumps(
-                        {'persona': persona_ctx, 'instruction': instruction, 'feedback_batch': [shrunk]},
-                        ensure_ascii=False,
-                    )}],
-                    system=_BATCH_ANALYSIS_SYSTEM,
-                    on_completion=metrics.record,
-                )
-            else:
-                raise
-        else:
-            raise
-    try:
-        parsed = _parse_analysis_payload(extract_json(result.text), allowed_ids)
-    except ValueError:
-        raise UpstreamError('invalid persona analysis output; persona unchanged') from None
-    return [parsed]
+        try:
+            return [_parse_analysis_payload(extract_json(result.text), allowed_ids)]
+        except ValueError:
+            raise UpstreamError('invalid persona analysis output; persona unchanged') from None
+
+    def compact_single(subset: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+        return [_shrink_evidence_item(subset[0], 350)]
+
+    return await _halve_on_refused(
+        batch,
+        min_split_size=1,
+        run_once=run_once,
+        compact_minimal=compact_single,
+        stage_label='analysis',
+    )
+
+
+async def _reduce_group_adaptive(
+    chat: ChatModel,
+    persona_ctx: dict[str, Any],
+    instruction: str,
+    group: list[dict[str, Any]],
+    *,
+    allowed_ids: set[int],
+    max_tokens: int,
+    budget_tokens: int,
+    metrics: UsageTotals,
+) -> list[dict[str, Any]]:
+    async def run_once(subset: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        payload = {'persona': persona_ctx, 'instruction': instruction, 'batch_analyses': subset}
+        result = await chat.complete(
+            [{'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}],
+            system=_REDUCE_SYSTEM,
+            max_tokens=max_tokens,
+            on_completion=metrics.record,
+        )
+        try:
+            return [_parse_analysis_payload(extract_json(result.text), allowed_ids)]
+        except ValueError:
+            raise UpstreamError('invalid persona reduce output; persona unchanged') from None
+
+    def compact_pair(subset: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+        current_tokens = max((estimate_json_tokens(rep) for rep in subset), default=0)
+        target = min(max(budget_tokens // max(len(subset) * 2, 2), 180), max(current_tokens // 2, 120))
+        return [_compact_analysis_report(rep, target) for rep in subset]
+
+    return await _halve_on_refused(
+        group,
+        min_split_size=2,
+        run_once=run_once,
+        compact_minimal=compact_pair,
+        stage_label='reduce',
+    )
 
 
 async def _reduce_analyses(
@@ -394,10 +520,11 @@ async def _reduce_analyses(
     analyses: list[dict[str, Any]],
     *,
     allowed_ids: set[int],
+    max_tokens: int,
     budget_tokens: int,
     metrics: UsageTotals,
 ) -> tuple[dict[str, Any], int]:
-    """Recursively merge multiple batch analyses until one bounded synthesis report remains."""
+    """Recursively merge multiple batch analyses until one report remains; never silently drop batches."""
     if not analyses:
         return {'findings': [], 'contrastive_pairs': [], 'source_observations': [], 'unresolved': []}, 0
     if len(analyses) == 1:
@@ -405,13 +532,20 @@ async def _reduce_analyses(
 
     current = analyses
     rounds = 0
-    max_rounds = 6
-    while len(current) > 1 and rounds < max_rounds:
+    # Logarithmic bound (at least 8 rounds, enough for >1000 batches even with pair-only reductions).
+    max_rounds = max(8, int(math.ceil(math.log2(len(analyses)))) + 4)
+    per_report_cap = max(budget_tokens // 2, 200)
+
+    while len(current) > 1:
+        if rounds >= max_rounds:
+            raise UpstreamError('persona analysis reduction did not converge; persona unchanged')
         rounds += 1
+        # Bound each individual report so at least two reports can always be paired within budget.
+        bounded = [_compact_analysis_report(rep, per_report_cap) for rep in current]
         groups: list[list[dict[str, Any]]] = []
         group: list[dict[str, Any]] = []
         group_tokens = 0
-        for item in current:
+        for item in bounded:
             cost = estimate_json_tokens(item)
             if group and group_tokens + cost > budget_tokens:
                 groups.append(group)
@@ -422,9 +556,12 @@ async def _reduce_analyses(
                 group_tokens += cost
         if group:
             groups.append(group)
-        # Ensure progress even if individual analysis blobs were unusually large.
-        if len(groups) == len(current):
-            groups = [current[i:i + 2] for i in range(0, len(current), 2)]
+
+        if len(groups) == len(bounded):
+            # Even after per_report_cap, each report exceeded half the budget; compress tighter before pairing.
+            tighter_cap = max(per_report_cap // 2, 160)
+            tighter = [_compact_analysis_report(rep, tighter_cap) for rep in bounded]
+            groups = [tighter[i:i + 2] for i in range(0, len(tighter), 2)]
 
         next_level: list[dict[str, Any]] = []
         for grp in groups:
@@ -432,58 +569,21 @@ async def _reduce_analyses(
                 next_level.append(grp[0])
                 continue
             merged = await _reduce_group_adaptive(
-                chat, persona_ctx, instruction, grp, allowed_ids=allowed_ids, metrics=metrics,
+                chat,
+                persona_ctx,
+                instruction,
+                grp,
+                allowed_ids=allowed_ids,
+                max_tokens=max_tokens,
+                budget_tokens=budget_tokens,
+                metrics=metrics,
             )
             next_level.extend(merged)
+        if len(next_level) >= len(current):
+            raise UpstreamError('persona analysis reduction made no progress; persona unchanged')
         current = next_level
 
-    if len(current) > 1:
-        # Fallback mechanical merge if max_rounds was reached.
-        combined = {
-            'findings': [f for a in current for f in a.get('findings', [])][:40],
-            'contrastive_pairs': [p for a in current for p in a.get('contrastive_pairs', [])][:30],
-            'source_observations': [s for a in current for s in a.get('source_observations', [])][:30],
-            'unresolved': [u for a in current for u in a.get('unresolved', [])][:40],
-        }
-        return combined, rounds
     return current[0], rounds
-
-
-async def _reduce_group_adaptive(
-    chat: ChatModel,
-    persona_ctx: dict[str, Any],
-    instruction: str,
-    group: list[dict[str, Any]],
-    *,
-    allowed_ids: set[int],
-    metrics: UsageTotals,
-) -> list[dict[str, Any]]:
-    payload = {
-        'persona': persona_ctx,
-        'instruction': instruction,
-        'batch_analyses': group,
-    }
-    try:
-        result = await chat.complete(
-            [{'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}],
-            system=_REDUCE_SYSTEM,
-            on_completion=metrics.record,
-        )
-    except UpstreamError as exc:
-        if _is_context_overflow(exc) and len(group) > 2:
-            mid = len(group) // 2
-            left = await _reduce_group_adaptive(
-                chat, persona_ctx, instruction, group[:mid], allowed_ids=allowed_ids, metrics=metrics,
-            )
-            right = await _reduce_group_adaptive(
-                chat, persona_ctx, instruction, group[mid:], allowed_ids=allowed_ids, metrics=metrics,
-            )
-            return left + right
-        raise
-    try:
-        return [_parse_analysis_payload(extract_json(result.text), allowed_ids)]
-    except ValueError:
-        raise UpstreamError('invalid persona reduce output; persona unchanged') from None
 
 
 async def run_evolution_pipeline(
@@ -499,14 +599,6 @@ async def run_evolution_pipeline(
 ) -> PersonaProposal:
     """Execute the full Analyze -> (Recursive Reduce) -> Synthesize Persona evolution pipeline."""
     persona_ctx = _compact_persona_context(current)
-    max_input = _input_budget(context_window, chat.spec.max_tokens)
-    fixed_overhead = (
-        estimate_tokens(_BATCH_ANALYSIS_SYSTEM)
-        + estimate_json_tokens(persona_ctx)
-        + estimate_tokens(instruction)
-        + 256
-    )
-    evidence_budget = max(max_input - fixed_overhead, 1200)
 
     merged_analysis: dict[str, Any] = {
         'findings': [],
@@ -514,12 +606,19 @@ async def run_evolution_pipeline(
         'source_observations': [],
         'unresolved': [],
     }
-    batch_count = 0
+    planned_batch_count = 0
     reduce_rounds = 0
 
     if enriched_feedback:
         allowed_ids = {int(row['feedback_id']) for row in enriched_feedback}
+        analyze_out, evidence_budget = _stage_token_budgets(
+            context_window, chat,
+            system_prompt=_BATCH_ANALYSIS_SYSTEM,
+            persona_ctx=persona_ctx,
+            instruction=instruction,
+        )
         batches = pack_feedback_batches(enriched_feedback, budget_tokens=evidence_budget)
+        planned_batch_count = len(batches)
         batch_analyses: list[dict[str, Any]] = []
         for batch in batches:
             analyzed = await _analyze_batch_adaptive(
@@ -528,41 +627,79 @@ async def run_evolution_pipeline(
                 instruction,
                 batch,
                 allowed_ids=allowed_ids,
+                max_tokens=analyze_out,
                 metrics=metrics,
             )
             batch_analyses.extend(analyzed)
-        batch_count = len(batch_analyses)
-        reduce_budget = max(max_input - fixed_overhead, 1200)
-        merged_analysis, reduce_rounds = await _reduce_analyses(
-            chat,
-            persona_ctx,
-            instruction,
-            batch_analyses,
-            allowed_ids=allowed_ids,
-            budget_tokens=reduce_budget,
-            metrics=metrics,
-        )
+
+        if len(batch_analyses) > 1:
+            reduce_out, reduce_budget = _stage_token_budgets(
+                context_window, chat,
+                system_prompt=_REDUCE_SYSTEM,
+                persona_ctx=persona_ctx,
+                instruction=instruction,
+            )
+            merged_analysis, reduce_rounds = await _reduce_analyses(
+                chat,
+                persona_ctx,
+                instruction,
+                batch_analyses,
+                allowed_ids=allowed_ids,
+                max_tokens=reduce_out,
+                budget_tokens=reduce_budget,
+                metrics=metrics,
+            )
+        elif batch_analyses:
+            merged_analysis = batch_analyses[0]
 
     synth_system = _SYNTHESIZE_SYSTEM.format(limit=profile_limit)
-    synth_payload: dict[str, Any] = {
-        'persona': persona_ctx,
-        'instruction': instruction,
-        'feedback_count': len(enriched_feedback),
-        'analysis': merged_analysis,
-    }
-    try:
-        synth_result = await chat.complete(
+    synth_out, synth_analysis_budget = _stage_token_budgets(
+        context_window, chat,
+        system_prompt=synth_system,
+        persona_ctx=persona_ctx,
+        instruction=instruction,
+        require_variable_room=bool(enriched_feedback),
+    )
+    analysis_for_synth = _compact_analysis_report(merged_analysis, synth_analysis_budget)
+
+    async def call_synthesize(analysis_obj: dict[str, Any]):
+        synth_payload: dict[str, Any] = {
+            'persona': persona_ctx,
+            'instruction': instruction,
+            'feedback_count': len(enriched_feedback),
+            'analysis': analysis_obj,
+        }
+        return await chat.complete(
             [{'role': 'user', 'content': json.dumps(synth_payload, ensure_ascii=False)}],
             system=synth_system,
+            max_tokens=synth_out,
             on_completion=metrics.record,
         )
+
+    try:
+        synth_result = await call_synthesize(analysis_for_synth)
     except UpstreamError as exc:
-        raise UpstreamError(f'persona evolution failed ({type(exc).__name__}); persona unchanged') from None
+        if _is_payload_refused(exc):
+            current_tokens = estimate_json_tokens(analysis_for_synth)
+            tighter_target = min(max(synth_analysis_budget // 2, 200), max(current_tokens // 2, 120))
+            tighter_analysis = _compact_analysis_report(analysis_for_synth, tighter_target)
+            if tighter_analysis != analysis_for_synth:
+                log.info('persona synthesis refused (%s); retrying with compacted analysis', type(exc).__name__)
+                try:
+                    synth_result = await call_synthesize(tighter_analysis)
+                except UpstreamError as retry_exc:
+                    raise UpstreamError(
+                        f'persona evolution failed ({type(retry_exc).__name__}); persona unchanged'
+                    ) from None
+            else:
+                raise UpstreamError(f'persona evolution failed ({type(exc).__name__}); persona unchanged') from None
+        else:
+            raise UpstreamError(f'persona evolution failed ({type(exc).__name__}); persona unchanged') from None
 
     analysis_view = EvolutionAnalysis(
         findings=[EvolutionFinding.model_validate(f) for f in merged_analysis.get('findings', [])],
         unresolved=[EvolutionUnresolved.model_validate(u) for u in merged_analysis.get('unresolved', [])],
-        batch_count=batch_count,
+        batch_count=planned_batch_count,
         reduce_rounds=reduce_rounds,
         links_considered=enrichment_stats.links_considered,
         links_selected=enrichment_stats.links_selected,
@@ -580,13 +717,6 @@ async def run_evolution_pipeline(
         )
     except ValueError:
         raise UpstreamError('invalid persona evolution output; persona unchanged') from None
-
-
-def evolution_messages(current: PersonaView, instruction: str, feedback: list[dict[str, Any]],
-                       limit: int) -> tuple[str, list[dict[str, str]]]:
-    """Compatibility helper rendering the synthesis system prompt and payload directly."""
-    body = {'persona': _compact_persona_context(current), 'instruction': instruction, 'feedback': feedback}
-    return _SYNTHESIZE_SYSTEM.format(limit=limit), [{'role': 'user', 'content': json.dumps(body, ensure_ascii=False)}]
 
 
 def make_proposal(

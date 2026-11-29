@@ -2,19 +2,18 @@
 
 Extracts candidate URLs from item fields and body text, asks an LLM to select
 the 0-3 most informative URLs per item (only when needed), fetches them safely
-over HTTP with SSRF protection and bounded payload size, and caches results in
-SQLite so repeated dry-run evolutions do not re-download the same pages.
+over HTTP with connection-layer SSRF protection and bounded payload size, and
+caches non-error results in SQLite so repeated dry-run evolutions do not
+re-download the same pages.
 """
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import json
 import logging
 import re
-import socket
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from email.message import Message
 from typing import Any
@@ -28,16 +27,18 @@ from tentacles.llm.json import extract_json
 from tentacles.llm.registry import ModelRegistry
 from tentacles.llm.types import UsageTotals
 from tentacles.models import is_http_url, normalize_url
-from tentacles.net import HttpPool
+from tentacles.net import BlockedPrivateHostError, HttpPool, resolve_public_ips
 from tentacles.personas.models import PersonaUpdate
-from tentacles.store import Store
+from tentacles.store import Store, URL_CACHE_MAX_TEXT_CHARS, UrlCacheRecord
 from tentacles.text import html_to_text, truncate
 from tentacles.timeutil import parse_duration, to_utc
 
 log = logging.getLogger(__name__)
 
-_URL_RE = re.compile(r'https?://[^\s<>()\[\]"\'`]+', re.IGNORECASE)
-_TRAILING_PUNCT = '.,;:!?)]}>\'\"，。；：！？）】》'
+# Allow parentheses inside body URLs (e.g. Wikipedia links); unmatched trailing delimiters
+# are trimmed carefully by `_clean_url(..., strip_surrounding=True)`.
+_URL_RE = re.compile(r'https?://[^\s<>\[\]"\'`]+', re.IGNORECASE)
+_TRAILING_PUNCT = '.,;:!?]}>\'\"，。；：！？）】》'
 _MAX_RESPONSE_BYTES = 1_500_000
 _MAX_REDIRECTS = 4
 _TEXT_CONTENT_TYPES = (
@@ -57,7 +58,6 @@ _NON_TEXT_EXTENSIONS = frozenset({
 _NON_TEXT_HOSTS = frozenset({
     'i.redd.it', 'v.redd.it', 'preview.redd.it', 'pbs.twimg.com', 'video.twimg.com',
 })
-# Keep track of low-value utility paths (unsubscribe, tracking, login) to deprioritize/skip.
 _NOISE_PATH_MARKERS = (
     '/unsubscribe', '/optout', '/opt-out', '/preferences', '/manage-subscription',
     '/privacy', '/terms', '/login', '/signin', '/signup', '/register',
@@ -97,12 +97,34 @@ class EnrichmentStats:
     links_failed: int = 0
 
 
-@dataclass
+@dataclass(frozen=True)
 class CandidateUrl:
     cid: str
     url: str
     normalized_url: str
     role: str  # 'external_url' | 'url' | 'body_url' | 'comments_url'
+
+
+def _clean_url(raw: Any, *, from_prose: bool = False) -> str:
+    """Clean a structured or prose-extracted URL while preserving balanced parentheses."""
+    if not isinstance(raw, str):
+        return ''
+    value = raw.strip()
+    if not value:
+        return ''
+    if not from_prose:
+        return value
+    # Strip trailing punctuation and unmatched closing parens iteratively so
+    # markdown `(https://en.wikipedia.org/wiki/Function_(mathematics)).` resolves cleanly.
+    while value:
+        if value[-1] in _TRAILING_PUNCT:
+            value = value[:-1]
+            continue
+        if value[-1] == ')' and value.count(')') > value.count('('):
+            value = value[:-1]
+            continue
+        break
+    return value
 
 
 def extract_candidate_urls(row: Mapping[str, Any], *, max_candidates: int = 12) -> list[CandidateUrl]:
@@ -123,7 +145,7 @@ def extract_candidate_urls(row: Mapping[str, Any], *, max_candidates: int = 12) 
         text = row.get(field_name)
         if isinstance(text, str) and text:
             for match in _URL_RE.findall(text):
-                cleaned = _clean_url(match)
+                cleaned = _clean_url(match, from_prose=True)
                 if cleaned:
                     raw_pairs.append(('body_url', cleaned))
 
@@ -146,18 +168,6 @@ def extract_candidate_urls(row: Mapping[str, Any], *, max_candidates: int = 12) 
     return candidates
 
 
-def _clean_url(raw: Any) -> str:
-    if not isinstance(raw, str):
-        return ''
-    value = raw.strip().rstrip(_TRAILING_PUNCT)
-    if not value:
-        return ''
-    # Balance parentheses for Wikipedia-like URLs if stripping removed a matching ')'.
-    while value.endswith(')') and value.count('(') < value.count(')'):
-        value = value[:-1]
-    return value
-
-
 def _is_obviously_non_article_url(url: str) -> bool:
     parsed = urlsplit(url)
     host = (parsed.hostname or '').casefold()
@@ -171,35 +181,6 @@ def _is_obviously_non_article_url(url: str) -> bool:
     if any(marker in path for marker in _NOISE_PATH_MARKERS):
         return True
     return False
-
-
-def _is_public_ip(address: str) -> bool:
-    try:
-        ip = ipaddress.ip_address(address)
-    except ValueError:
-        return False
-    return ip.is_global and not (
-        ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
-        or ip.is_reserved or ip.is_unspecified
-    )
-
-
-def _check_host_public(host: str) -> bool:
-    """Resolve host and reject loopback / private / link-local / reserved addresses (SSRF guard)."""
-    lowered = host.strip().casefold().rstrip('.')
-    if not lowered or lowered in {'localhost', 'localhost.localdomain'} or lowered.endswith('.local'):
-        return False
-    try:
-        return _is_public_ip(lowered)
-    except ValueError:
-        pass
-    try:
-        infos = socket.getaddrinfo(lowered, None, type=socket.SOCK_STREAM)
-    except OSError:
-        return False
-    if not infos:
-        return False
-    return all(_is_public_ip(str(info[4][0])) for info in infos)
 
 
 def _extract_reddit_json_text(payload: Any) -> tuple[str, str]:
@@ -227,7 +208,6 @@ def _extract_reddit_json_text(payload: Any) -> tuple[str, str]:
     permalink = str(post.get('permalink') or '').strip()
     if linked and permalink and permalink not in linked:
         parts.append(f'Linked URL: {linked}')
-    # Include top 3 non-stickied comments lightly only when selftext is very short.
     if len(selftext) < 300 and len(payload) > 1 and isinstance(payload[1], dict):
         comments_data = ((payload[1].get('data') or {}).get('children') or [])
         snippets: list[str] = []
@@ -287,6 +267,22 @@ def _reddit_json_url(url: str) -> str | None:
     return None
 
 
+def _error_record(normalized: str, url: str, final_url: str, error: str,
+                  http_status: int | None, now: datetime) -> UrlCacheRecord:
+    return UrlCacheRecord(
+        normalized_url=normalized,
+        url=url,
+        final_url=final_url,
+        status='error',
+        http_status=http_status,
+        content_type='',
+        title='',
+        text='',
+        error=error,
+        fetched_at=now,
+    ).bounded()
+
+
 async def _fetch_one_url(
     url: str,
     *,
@@ -295,11 +291,15 @@ async def _fetch_one_url(
     timeout: float,
     now: datetime,
     check_public: bool,
-) -> dict[str, Any]:
-    """Fetch one URL safely over HTTP (with bounded body & redirect checks)."""
+) -> UrlCacheRecord:
+    """Fetch one URL over HTTP with connection-layer SSRF enforcement and bounded body reads."""
     normalized = normalize_url(url)
     target = _reddit_json_url(url) or url
-    client = http.client(proxy, scope='persona-evolve')
+    client = http.client(proxy, scope='persona-evolve', public_only=check_public)
+    # Direct production connections validate and pin the resolved public IP inside
+    # `_PublicOnlyNetworkBackend.connect_tcp()` (eliminating DNS rebinding / TOCTOU).
+    # When a proxy or custom transport handles dialing, pre-validate each hop host here.
+    needs_hop_precheck = check_public and (proxy is not None or http.has_custom_transport)
     current = target
     final_url = current
     http_status: int | None = None
@@ -308,9 +308,9 @@ async def _fetch_one_url(
         for _ in range(_MAX_REDIRECTS + 1):
             parsed = urlsplit(current)
             if parsed.scheme not in {'http', 'https'} or not parsed.hostname:
-                return _cache_error(normalized, url, final_url, 'invalid_url', None, now)
-            if check_public and not await run_blocking(_check_host_public, parsed.hostname):
-                return _cache_error(normalized, url, final_url, 'blocked_private_host', None, now)
+                return _error_record(normalized, url, final_url, 'invalid_url', None, now)
+            if needs_hop_precheck:
+                await run_blocking(resolve_public_ips, parsed.hostname)
 
             headers = {'Accept': 'text/html, application/xhtml+xml, application/json, text/plain;q=0.8'}
             async with client.stream('GET', current, headers=headers, timeout=timeout, follow_redirects=False) as resp:
@@ -319,15 +319,17 @@ async def _fetch_one_url(
                 if 300 <= resp.status_code < 400:
                     location = resp.headers.get('location')
                     if not location:
-                        return _cache_error(normalized, url, final_url, f'http_{resp.status_code}', http_status, now)
+                        return _error_record(normalized, url, final_url, f'http_{resp.status_code}', http_status, now)
                     current = urljoin(final_url, location)
                     continue
                 if not resp.is_success:
-                    return _cache_error(normalized, url, final_url, f'http_{resp.status_code}', http_status, now)
+                    return _error_record(normalized, url, final_url, f'http_{resp.status_code}', http_status, now)
                 content_type = (resp.headers.get('content-type') or '').strip()
                 media_type = content_type.split(';', 1)[0].strip().casefold()
                 if media_type and media_type not in _TEXT_CONTENT_TYPES:
-                    return _cache_error(normalized, url, final_url, f'unsupported_content_type:{media_type}', http_status, now)
+                    return _error_record(
+                        normalized, url, final_url, f'unsupported_content_type:{media_type}', http_status, now,
+                    )
                 chunks: list[bytes] = []
                 total = 0
                 async for chunk in resp.aiter_bytes():
@@ -341,45 +343,31 @@ async def _fetch_one_url(
                 raw = b''.join(chunks)
                 break
         else:
-            return _cache_error(normalized, url, final_url, 'too_many_redirects', http_status, now)
+            return _error_record(normalized, url, final_url, 'too_many_redirects', http_status, now)
+    except BlockedPrivateHostError:
+        return _error_record(normalized, url, final_url, 'blocked_private_host', http_status, now)
     except httpx.HTTPError as exc:
-        return _cache_error(normalized, url, final_url, f'http_error:{type(exc).__name__}', http_status, now)
+        return _error_record(normalized, url, final_url, f'http_error:{type(exc).__name__}', http_status, now)
 
     try:
         title, text = await run_blocking(_extract_html_title_and_text, raw, content_type)
     except Exception as exc:
-        return _cache_error(normalized, url, final_url, f'parse_error:{type(exc).__name__}', http_status, now)
+        return _error_record(normalized, url, final_url, f'parse_error:{type(exc).__name__}', http_status, now)
 
     text = text.strip()
-    status = 'ok' if text else 'empty'
-    return {
-        'normalized_url': normalized,
-        'url': url,
-        'final_url': final_url,
-        'status': status,
-        'http_status': http_status,
-        'content_type': content_type[:120],
-        'title': title,
-        'text': truncate(text, 20000),
-        'error': None if status == 'ok' else 'empty_extracted_text',
-        'fetched_at': now,
-    }
-
-
-def _cache_error(normalized: str, url: str, final_url: str, error: str,
-                 http_status: int | None, now: datetime) -> dict[str, Any]:
-    return {
-        'normalized_url': normalized,
-        'url': url,
-        'final_url': final_url,
-        'status': 'error',
-        'http_status': http_status,
-        'content_type': '',
-        'title': '',
-        'text': '',
-        'error': error,
-        'fetched_at': now,
-    }
+    status: Any = 'ok' if text else 'empty'
+    return UrlCacheRecord(
+        normalized_url=normalized,
+        url=url,
+        final_url=final_url,
+        status=status,
+        http_status=http_status,
+        content_type=content_type,
+        title=title,
+        text=truncate(text, URL_CACHE_MAX_TEXT_CHARS),
+        error=None if status == 'ok' else 'empty_extracted_text',
+        fetched_at=now,
+    ).bounded()
 
 
 def _select_model_name(models: ModelRegistry) -> str:
@@ -399,7 +387,7 @@ async def _select_key_urls_with_llm(
     max_urls: int,
     metrics: UsageTotals,
 ) -> dict[int, list[CandidateUrl]]:
-    """Ask LLM to pick 0..max_urls key URLs per item; falls back safely on malformed output."""
+    """Ask LLM to pick 0..max_urls key URLs per item; fallback is conservative (external_url only)."""
     if not items_with_candidates or max_urls <= 0:
         return {}
     model_name = _select_model_name(models)
@@ -407,17 +395,17 @@ async def _select_key_urls_with_llm(
     system = _URL_SELECT_SYSTEM.format(max_urls=max_urls)
     selected: dict[int, list[CandidateUrl]] = {}
 
-    # Chunk items so each URL-selection call stays small and reliable.
     chunk_size = 12
     for start in range(0, len(items_with_candidates), chunk_size):
         chunk = items_with_candidates[start:start + chunk_size]
         payload = []
         lookup: dict[int, dict[str, CandidateUrl]] = {}
-        fallback: dict[int, list[CandidateUrl]] = {}
+        conservative_fallback: dict[int, list[CandidateUrl]] = {}
         for row, candidates in chunk:
             fb_id = int(row['id'])
             lookup[fb_id] = {c.cid: c for c in candidates}
-            fallback[fb_id] = candidates[:max_urls]
+            # On selection failure, avoid blindly burning fetch quota on arbitrary body links.
+            conservative_fallback[fb_id] = [c for c in candidates if c.role == 'external_url'][:1]
             payload.append({
                 'feedback_id': fb_id,
                 'rating': row.get('rating'),
@@ -457,32 +445,31 @@ async def _select_key_urls_with_llm(
                             break
                 selected[raw_id] = picks
         except Exception as exc:
-            log.warning('persona URL selection degraded to heuristic fallback (%s)', type(exc).__name__)
-            for fb_id, default_picks in fallback.items():
+            log.warning('persona URL selection degraded to conservative fallback (%s)', type(exc).__name__)
+            for fb_id, default_picks in conservative_fallback.items():
                 selected.setdefault(fb_id, default_picks)
     return selected
 
 
 def _needs_url_enrichment(row: Mapping[str, Any], candidates: Sequence[CandidateUrl]) -> bool:
-    """Items with external links, body links, or short/title-only stored content benefit from enrichment."""
+    """Items with external/body links or short/title-only stored content benefit from enrichment."""
     if not candidates:
         return False
     title = str(row.get('title') or '').strip()
     content = str(row.get('content') or '').strip()
     if any(c.role in {'external_url', 'body_url'} for c in candidates):
         return True
-    # Content is empty, effectively just the title, or very brief -> primary URL may hold the real article.
     if not content or content == title or len(content) < 400:
         return True
     return False
 
 
 def _evidence_quality(row: Mapping[str, Any], linked_docs: Sequence[Mapping[str, Any]]) -> str:
-    """Explicitly grade how much ground-truth content the analyzer actually saw."""
+    """Explicitly grade how much ground-truth content the analyzer actually receives."""
     title = str(row.get('title') or '').strip()
     content = str(row.get('content') or '').strip()
     has_rich_body = len(content) >= 240 and content != title
-    fetched_ok = any(doc.get('status') == 'ok' and len(str(doc.get('text') or '')) >= 120 for doc in linked_docs)
+    fetched_ok = any(doc.get('status') == 'ok' and len(str(doc.get('excerpt') or '')) >= 120 for doc in linked_docs)
     fetched_failed = any(doc.get('status') in {'error', 'empty'} for doc in linked_docs)
     has_note = bool(str(row.get('note') or '').strip())
     if has_rich_body or fetched_ok:
@@ -492,6 +479,75 @@ def _evidence_quality(row: Mapping[str, Any], linked_docs: Sequence[Mapping[str,
     if has_note:
         return 'metadata_with_note'
     return 'metadata_only'
+
+
+def _project_evidence_record(
+    row: Mapping[str, Any],
+    *,
+    selected_urls: Sequence[CandidateUrl],
+    records_by_norm: Mapping[str, UrlCacheRecord],
+    source_meta: SourceMeta | None,
+    update: PersonaUpdate,
+) -> dict[str, Any]:
+    """Project one feedback DB row + fetched URL records into the analyzer's evidence JSON shape."""
+    fb_id = int(row['id'])
+    source_id = str(row.get('source_id') or '')
+    raw_meta = row.get('meta')
+    meta: Mapping[str, Any] = raw_meta if isinstance(raw_meta, Mapping) else {}
+    raw_metrics = meta.get('metrics')
+    metrics_map: Mapping[str, Any] = raw_metrics if isinstance(raw_metrics, Mapping) else {}
+
+    linked_docs: list[dict[str, Any]] = []
+    for cand in selected_urls:
+        doc = records_by_norm.get(cand.normalized_url)
+        if doc is None:
+            linked_docs.append({'url': cand.url, 'role': cand.role, 'status': 'skipped_budget'})
+            continue
+        entry: dict[str, Any] = {'url': cand.url, 'role': cand.role, 'status': doc.status}
+        if doc.title:
+            entry['title'] = truncate(doc.title, 240)
+        if doc.status == 'ok' and doc.text:
+            entry['excerpt'] = truncate(doc.text, update.max_link_chars)
+        elif doc.error:
+            entry['error'] = doc.error
+        linked_docs.append(entry)
+
+    content = str(row.get('content') or '').strip()
+    summary = str(row.get('summary') or '').strip()
+    title = str(row.get('title') or '').strip()
+    if content == title:
+        content = ''
+    if summary == title or summary == content:
+        summary = ''
+
+    return {
+        'feedback_id': fb_id,
+        'item_id': row.get('item_id', ''),
+        'rating': row.get('rating'),
+        'rating_label': 'like' if row.get('rating') == 1 else 'dislike',
+        'note': truncate(str(row.get('note') or '').strip(), 1500),
+        'feedback_at': row.get('created_at'),
+        'source': {
+            'id': source_id,
+            'kind': row.get('kind', ''),
+            'name': source_meta.name if source_meta and source_meta.name else source_id,
+            'preset': source_meta.preset if source_meta else '',
+        },
+        'item': {
+            'title': truncate(title, 500),
+            'author': str(row.get('author') or '').strip(),
+            'published': row.get('published'),
+            'url': str(row.get('url') or '').strip(),
+            'external_url': str(meta.get('external_url') or '').strip(),
+            'comments_url': str(meta.get('comments_url') or '').strip(),
+            'metrics': dict(metrics_map),
+            'summary': truncate(summary, min(update.max_item_chars, 1200)),
+            'content': truncate(content, update.max_item_chars),
+            'content_truncated': bool(row.get('content_truncated')),
+        },
+        'linked_content': linked_docs,
+        'evidence_quality': _evidence_quality(row, linked_docs),
+    }
 
 
 async def enrich_feedback_evidence(
@@ -508,13 +564,10 @@ async def enrich_feedback_evidence(
 ) -> tuple[list[dict[str, Any]], EnrichmentStats]:
     """Attach structured source metadata, stored body, and LLM-selected cached URL excerpts."""
     stats = EnrichmentStats()
-    candidates_by_fb: dict[int, list[CandidateUrl]] = {}
     need_selection: list[tuple[Mapping[str, Any], list[CandidateUrl]]] = []
 
     for row in feedback_rows:
-        fb_id = int(row['id'])
         candidates = extract_candidate_urls(row)
-        candidates_by_fb[fb_id] = candidates
         stats.links_considered += len(candidates)
         if update.fetch_links and update.max_urls_per_item > 0 and update.max_link_fetches > 0 and http is not None:
             if _needs_url_enrichment(row, candidates):
@@ -529,7 +582,6 @@ async def enrich_feedback_evidence(
             metrics=metrics,
         )
 
-    # Deduplicate selected URLs globally while respecting per-evolution fetch budget.
     unique_selected: dict[str, tuple[CandidateUrl, str | None]] = {}
     for row in feedback_rows:
         fb_id = int(row['id'])
@@ -540,24 +592,26 @@ async def enrich_feedback_evidence(
             if cand.normalized_url not in unique_selected:
                 unique_selected[cand.normalized_url] = (cand, proxy)
 
-    cached_by_norm: dict[str, dict[str, Any]] = {}
+    records_by_norm: dict[str, UrlCacheRecord] = {}
     if unique_selected:
         ttl = parse_duration(update.link_cache_ttl)
         min_fetched = to_utc(now) - ttl
         urls = [pair[0].url for pair in unique_selected.values()]
-        cached_by_norm = await run_store_call(store.get_url_cache, urls, min_fetched_at=min_fetched)
-        stats.links_cached = len(cached_by_norm)
+        cached = await run_store_call(store.get_url_cache, urls, min_fetched_at=min_fetched)
+        # Ignore any legacy cached error entries so transient errors remain retryable.
+        records_by_norm = {norm: rec for norm, rec in cached.items() if rec.status != 'error'}
+        stats.links_cached = len(records_by_norm)
 
         to_fetch = [
             (norm, pair[0], pair[1])
             for norm, pair in unique_selected.items()
-            if norm not in cached_by_norm
+            if norm not in records_by_norm
         ][:update.max_link_fetches]
 
         if to_fetch and http is not None:
             sem = asyncio.Semaphore(update.link_fetch_concurrency)
 
-            async def worker(cand: CandidateUrl, proxy: str | None) -> dict[str, Any]:
+            async def worker(cand: CandidateUrl, proxy: str | None) -> UrlCacheRecord:
                 async with sem:
                     return await _fetch_one_url(
                         cand.url,
@@ -569,84 +623,25 @@ async def enrich_feedback_evidence(
                     )
 
             fetched_rows = await asyncio.gather(*(worker(cand, proxy) for _, cand, proxy in to_fetch))
-            await run_store_call(store.put_url_cache, fetched_rows)
+            # Persist only non-error results ('ok' / 'empty') so transient fetch errors can recover.
+            cacheable = [rec for rec in fetched_rows if rec.status != 'error']
+            if cacheable:
+                await run_store_call(store.put_url_cache, cacheable)
             for fetched in fetched_rows:
-                cached_by_norm[fetched['normalized_url']] = fetched
-                if fetched['status'] == 'ok':
+                records_by_norm[fetched.normalized_url] = fetched
+                if fetched.status == 'ok':
                     stats.links_fetched += 1
                 else:
                     stats.links_failed += 1
 
-    # Also count failed cached hits so stats accurately reflect unavailable linked evidence.
-    # (Already fetched failures were counted above; keep fetched vs cached distinct.)
-
-    enriched: list[dict[str, Any]] = []
-    for row in feedback_rows:
-        fb_id = int(row['id'])
-        source_id = str(row.get('source_id') or '')
-        smeta = sources.get(source_id)
-        raw_meta = row.get('meta')
-        meta: Mapping[str, Any] = raw_meta if isinstance(raw_meta, Mapping) else {}
-        raw_metrics = meta.get('metrics')
-        metrics_map: Mapping[str, Any] = raw_metrics if isinstance(raw_metrics, Mapping) else {}
-
-        linked_docs: list[dict[str, Any]] = []
-        for cand in selected_by_fb.get(fb_id, []):
-            doc = cached_by_norm.get(cand.normalized_url)
-            if doc is None:
-                linked_docs.append({
-                    'url': cand.url,
-                    'role': cand.role,
-                    'status': 'skipped_budget',
-                })
-                continue
-            entry: dict[str, Any] = {
-                'url': cand.url,
-                'role': cand.role,
-                'status': doc['status'],
-            }
-            if doc.get('title'):
-                entry['title'] = truncate(str(doc['title']), 240)
-            if doc['status'] == 'ok' and doc.get('text'):
-                entry['excerpt'] = truncate(str(doc['text']), update.max_link_chars)
-            elif doc.get('error'):
-                entry['error'] = str(doc['error'])
-            linked_docs.append(entry)
-
-        content = str(row.get('content') or '').strip()
-        summary = str(row.get('summary') or '').strip()
-        title = str(row.get('title') or '').strip()
-        if content == title:
-            content = ''
-        if summary == title or summary == content:
-            summary = ''
-
-        record: dict[str, Any] = {
-            'feedback_id': fb_id,
-            'item_id': row.get('item_id', ''),
-            'rating': row.get('rating'),
-            'rating_label': 'like' if row.get('rating') == 1 else 'dislike',
-            'note': truncate(str(row.get('note') or '').strip(), 1500),
-            'feedback_at': row.get('created_at'),
-            'source': {
-                'id': source_id,
-                'kind': row.get('kind', ''),
-                'name': smeta.name if smeta and smeta.name else source_id,
-                'preset': smeta.preset if smeta else '',
-            },
-            'item': {
-                'title': truncate(title, 500),
-                'author': str(row.get('author') or '').strip(),
-                'published': row.get('published'),
-                'url': str(row.get('url') or '').strip(),
-                'external_url': str(meta.get('external_url') or '').strip(),
-                'metrics': dict(metrics_map),
-                'summary': truncate(summary, min(update.max_item_chars, 1200)),
-                'content': truncate(content, update.max_item_chars),
-                'content_truncated': bool(row.get('content_truncated')),
-            },
-            'linked_content': linked_docs,
-            'evidence_quality': _evidence_quality(row, linked_docs),
-        }
-        enriched.append(record)
+    enriched = [
+        _project_evidence_record(
+            row,
+            selected_urls=selected_by_fb.get(int(row['id']), ()),
+            records_by_norm=records_by_norm,
+            source_meta=sources.get(str(row.get('source_id') or '')),
+            update=update,
+        )
+        for row in feedback_rows
+    ]
     return enriched, stats

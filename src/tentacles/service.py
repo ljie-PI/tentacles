@@ -25,7 +25,7 @@ from tentacles.schemas import (
     TaskView, ModelView, Completion, ModelTest, TickOutcome, StorageArchive, StorageReindex, StorageStatus,
 )
 from tentacles.store import ItemQuery, RunErrorQuery, Store
-from tentacles.personas.manager import PersonaManager, _source_meta_map
+from tentacles.personas.manager import PersonaManager
 from tentacles.personas.models import FeedbackView, PersonaProposal, PersonaView
 from tentacles.pipelines.models import PipelineOutcome, ReportView, PipelineView
 from tentacles.scheduler import Scheduler
@@ -36,7 +36,8 @@ from tentacles.sources.imap_client import ImapFactory, connect_imap
 class TentaclesService:
     def __init__(self, config: AppConfig, store: Store, *,
                  transport: httpx.AsyncBaseTransport | None = None,
-                 clock: Callable[[], datetime] = utcnow, imap_factory: ImapFactory = connect_imap):
+                 clock: Callable[[], datetime] = utcnow, imap_factory: ImapFactory = connect_imap,
+                 check_public_hosts: bool = True):
         try:
             errors = validate_config(config, {persona.name for persona in store.list_personas()})
             if errors:
@@ -55,10 +56,9 @@ class TentaclesService:
             store,
             self.models,
             clock,
-            config.persona_update,
+            config,
             http=self._model_http,
-            sources=_source_meta_map(config),
-            check_public_hosts=transport is None,
+            check_public_hosts=check_public_hosts,
         )
         try:
             self.scheduler = Scheduler(config, store, self.models, clock,

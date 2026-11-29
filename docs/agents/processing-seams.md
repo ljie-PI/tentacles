@@ -275,3 +275,27 @@ re-committed. `FetchOutcome.stats` carries `pr_status`, `pr_url` and `pr_branch`
 branch is only ever read. `sources distill <ID>` is the explicit refresh: `FetchContext.distill`
 skips the "a script exists, so replay it" decision and re-runs the cold-start policy, PR
 publication included.
+
+Schema 20 adds `url_fetch_cache` keyed by `normalized_url` and accessed via
+`Store.get_url_cache` / `Store.put_url_cache` using typed `UrlCacheRecord` values with
+shared truncation constants (`URL_CACHE_MAX_*`). `Store.eligible_feedback` projects the
+full source/item context (`source_id`, `kind`, `url`, `page_url`, `author`, `published`,
+`title`, `summary`, `content`, `content_truncated`, and decoded `meta`) for Persona
+evolution. `personas/evidence.py` enriches feedback by extracting deduplicated candidate
+URLs (preserving balanced parentheses in prose), letting a lightweight model pick 0–3 key
+URLs per item (falling back conservatively to `external_url` on selection failure), and
+fetching them over `HttpPool.client(..., public_only=True)`. Direct connections enforce
+SSRF protection at the `httpcore` network backend layer (`net._PublicOnlyNetworkBackend`)
+by resolving DNS once, rejecting any non-public IP, and dialing the pinned IP so DNS
+rebinding cannot bypass the check; proxied or custom-transport calls pre-check each
+redirect hop via `net.resolve_public_ips`. Only non-error (`ok` / `empty`) fetch records
+are written to `url_fetch_cache` so transient network errors remain retryable across
+`dry-run` evolutions. `personas/evolution.py` owns the principle-driven
+Analyze → Recursive Reduce → Synthesize pipeline: each stage reserves an explicit
+`max_tokens` derived from `context_window` and the fixed framing so total request tokens
+stay bounded, halves/compacts on HTTP `400/413` (`_REFUSED_STATUSES`, matching
+`pipelines/decision.py`), compacts reports before pairing and before final synthesis, and
+raises `UpstreamError` instead of silently slicing reports if reduction cannot converge.
+`PersonaManager` accepts `AppConfig` directly (avoiding cross-module private helper
+imports), and `check_public_hosts` defaults to `True` as an explicit parameter rather
+than being coupled to custom transport injection.

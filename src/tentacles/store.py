@@ -31,6 +31,43 @@ from tentacles.pipelines.report_path import new_report_location
 log = logging.getLogger(__name__)
 
 
+URL_CACHE_MAX_TITLE_CHARS = 500
+URL_CACHE_MAX_TEXT_CHARS = 20000
+URL_CACHE_MAX_CONTENT_TYPE_CHARS = 120
+URL_CACHE_MAX_ERROR_CHARS = 500
+UrlCacheStatus = Literal['ok', 'empty', 'error']
+
+
+@dataclass(frozen=True)
+class UrlCacheRecord:
+    """Typed record shared across URL fetchers and Store's `url_fetch_cache` table."""
+
+    normalized_url: str
+    url: str
+    final_url: str
+    status: UrlCacheStatus
+    http_status: int | None
+    content_type: str
+    title: str
+    text: str
+    error: str | None
+    fetched_at: datetime
+
+    def bounded(self) -> 'UrlCacheRecord':
+        return UrlCacheRecord(
+            normalized_url=self.normalized_url,
+            url=self.url.strip(),
+            final_url=self.final_url,
+            status=self.status,
+            http_status=self.http_status,
+            content_type=self.content_type[:URL_CACHE_MAX_CONTENT_TYPE_CHARS],
+            title=self.title[:URL_CACHE_MAX_TITLE_CHARS],
+            text=self.text[:URL_CACHE_MAX_TEXT_CHARS],
+            error=self.error[:URL_CACHE_MAX_ERROR_CHARS] if self.error is not None else None,
+            fetched_at=to_utc(self.fetched_at),
+        )
+
+
 @dataclass
 class SourceState:
     source_id: str
@@ -769,13 +806,13 @@ class Store:
 
     # ---- url fetch cache ---------------------------------------------------
 
-    def get_url_cache(self, urls: Sequence[str], *, min_fetched_at: datetime | None = None) -> dict[str, dict[str, Any]]:
+    def get_url_cache(self, urls: Sequence[str], *, min_fetched_at: datetime | None = None) -> dict[str, UrlCacheRecord]:
         """Read cached URL fetches keyed by normalized URL, filtering out expired rows."""
         normalized = list(dict.fromkeys(normalize_url(url) for url in urls if url and url.strip()))
         if not normalized:
             return {}
         cutoff = to_iso(min_fetched_at) if min_fetched_at is not None else None
-        found: dict[str, dict[str, Any]] = {}
+        found: dict[str, UrlCacheRecord] = {}
         with self._lock:
             for start in range(0, len(normalized), _RESOLVE_CHUNK):
                 chunk = normalized[start:start + _RESOLVE_CHUNK]
@@ -790,35 +827,48 @@ class Store:
                     sql += ' AND fetched_at >= ?'
                     args.append(cutoff)
                 for row in self._conn.execute(sql, args).fetchall():
-                    found[row['normalized_url']] = dict(row)
+                    raw_status = row['status']
+                    status: UrlCacheStatus = (
+                        'ok' if raw_status == 'ok' else
+                        'empty' if raw_status == 'empty' else
+                        'error'
+                    )
+                    fetched = from_iso(row['fetched_at'])
+                    assert fetched is not None
+                    found[row['normalized_url']] = UrlCacheRecord(
+                        normalized_url=row['normalized_url'],
+                        url=row['url'],
+                        final_url=row['final_url'],
+                        status=status,
+                        http_status=row['http_status'],
+                        content_type=row['content_type'],
+                        title=row['title'],
+                        text=row['text'],
+                        error=row['error'],
+                        fetched_at=fetched,
+                    )
         return found
 
-    def put_url_cache(self, entries: Sequence[dict[str, Any]]) -> None:
-        """Upsert fetched URL content into the lightweight SQLite cache."""
+    def put_url_cache(self, entries: Sequence[UrlCacheRecord]) -> None:
+        """Upsert fetched URL records into the lightweight SQLite cache."""
         if not entries:
             return
         rows = []
-        for entry in entries:
-            url = str(entry.get('url') or '').strip()
-            if not url:
+        for raw in entries:
+            rec = raw.bounded()
+            if not rec.url:
                 continue
-            norm = str(entry.get('normalized_url') or normalize_url(url))
-            status = entry.get('status')
-            if status not in ('ok', 'empty', 'error'):
-                status = 'error'
-            fetched_at = entry.get('fetched_at')
-            stamp = to_iso(fetched_at) if isinstance(fetched_at, datetime) else str(fetched_at)
             rows.append((
-                norm,
-                url,
-                str(entry.get('final_url') or ''),
-                status,
-                entry.get('http_status'),
-                str(entry.get('content_type') or ''),
-                str(entry.get('title') or '')[:500],
-                str(entry.get('text') or '')[:40000],
-                str(entry['error'])[:500] if entry.get('error') is not None else None,
-                stamp,
+                rec.normalized_url or normalize_url(rec.url),
+                rec.url,
+                rec.final_url,
+                rec.status,
+                rec.http_status,
+                rec.content_type,
+                rec.title,
+                rec.text,
+                rec.error,
+                to_iso(rec.fetched_at),
             ))
         if not rows:
             return

@@ -172,14 +172,14 @@ class EvolutionFinding(BaseModel):
     pattern: str = Field(min_length=1, max_length=600)
     action: str = Field(default='', max_length=400)
     confidence: Literal['high', 'medium', 'low'] = 'medium'
-    feedback_ids: list[int] = Field(default_factory=list, max_length=200)
+    feedback_ids: list[int] = Field(default_factory=list, max_length=1000)
 
 
 class EvolutionUnresolved(BaseModel):
     """Feedback held back from strong profile edits due to sparse evidence or ambiguity."""
 
     model_config = ConfigDict(extra='forbid')
-    feedback_ids: list[int] = Field(default_factory=list, max_length=200)
+    feedback_ids: list[int] = Field(default_factory=list, max_length=1000)
     reason: str = Field(min_length=1, max_length=400)
 
 
