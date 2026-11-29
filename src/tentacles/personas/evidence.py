@@ -27,13 +27,28 @@ from tentacles.llm.json import extract_json
 from tentacles.llm.registry import ModelRegistry
 from tentacles.llm.types import UsageTotals
 from tentacles.models import is_http_url, normalize_url
-from tentacles.net import BlockedPrivateHostError, HttpPool, resolve_public_ips
+from tentacles.net import BlockedPrivateHostError, HostResolutionError, HttpPool, resolve_public_ips
 from tentacles.personas.models import PersonaUpdate
-from tentacles.store import Store, URL_CACHE_MAX_TEXT_CHARS, UrlCacheRecord
+from tentacles.store import Store, URL_CACHE_MAX_TEXT_CHARS, UrlCacheRecord, UrlCacheStatus
 from tentacles.text import html_to_text, truncate
 from tentacles.timeutil import parse_duration, to_utc
 
 log = logging.getLogger(__name__)
+
+# Permanent HTTP error statuses suitable for negative caching so dead links do not burn
+# fetch quota across repeated dry-run evolutions.
+_PERMANENT_ERROR_HTTP_STATUSES = frozenset({404, 410})
+_PERMANENT_ERROR_PREFIXES = ('invalid_url', 'blocked_private_host', 'unsupported_content_type:')
+
+
+def _is_cacheable_record(rec: UrlCacheRecord) -> bool:
+    """Single read/write policy: cache ok/empty results and permanent errors; retry transient failures."""
+    if rec.status in ('ok', 'empty'):
+        return True
+    if rec.http_status in _PERMANENT_ERROR_HTTP_STATUSES:
+        return True
+    err = rec.error or ''
+    return any(err.startswith(prefix) for prefix in _PERMANENT_ERROR_PREFIXES)
 
 # Allow parentheses inside body URLs (e.g. Wikipedia links); unmatched trailing delimiters
 # are trimmed carefully by `_clean_url(..., strip_surrounding=True)`.
@@ -346,6 +361,8 @@ async def _fetch_one_url(
             return _error_record(normalized, url, final_url, 'too_many_redirects', http_status, now)
     except BlockedPrivateHostError:
         return _error_record(normalized, url, final_url, 'blocked_private_host', http_status, now)
+    except HostResolutionError:
+        return _error_record(normalized, url, final_url, 'host_resolution_failed', http_status, now)
     except httpx.HTTPError as exc:
         return _error_record(normalized, url, final_url, f'http_error:{type(exc).__name__}', http_status, now)
 
@@ -355,7 +372,7 @@ async def _fetch_one_url(
         return _error_record(normalized, url, final_url, f'parse_error:{type(exc).__name__}', http_status, now)
 
     text = text.strip()
-    status: Any = 'ok' if text else 'empty'
+    status: UrlCacheStatus = 'ok' if text else 'empty'
     return UrlCacheRecord(
         normalized_url=normalized,
         url=url,
@@ -550,6 +567,59 @@ def _project_evidence_record(
     }
 
 
+async def _fetch_and_cache_urls(
+    unique_selected: Mapping[str, tuple[CandidateUrl, str | None]],
+    *,
+    store: Store,
+    http: HttpPool | None,
+    update: PersonaUpdate,
+    now: datetime,
+    check_public_hosts: bool,
+    stats: EnrichmentStats,
+) -> dict[str, UrlCacheRecord]:
+    """Load valid cached URL records, fetch uncached ones within budget, and persist cacheable outcomes."""
+    if not unique_selected:
+        return {}
+    ttl = parse_duration(update.link_cache_ttl)
+    min_fetched = to_utc(now) - ttl
+    urls = [pair[0].url for pair in unique_selected.values()]
+    cached = await run_store_call(store.get_url_cache, urls, min_fetched_at=min_fetched)
+    records_by_norm = {norm: rec for norm, rec in cached.items() if _is_cacheable_record(rec)}
+    stats.links_cached = len(records_by_norm)
+
+    to_fetch = [
+        (norm, pair[0], pair[1])
+        for norm, pair in unique_selected.items()
+        if norm not in records_by_norm
+    ][:update.max_link_fetches]
+
+    if to_fetch and http is not None:
+        sem = asyncio.Semaphore(update.link_fetch_concurrency)
+
+        async def worker(cand: CandidateUrl, proxy: str | None) -> UrlCacheRecord:
+            async with sem:
+                return await _fetch_one_url(
+                    cand.url,
+                    http=http,
+                    proxy=proxy,
+                    timeout=update.link_fetch_timeout,
+                    now=to_utc(now),
+                    check_public=check_public_hosts,
+                )
+
+        fetched_rows = await asyncio.gather(*(worker(cand, proxy) for _, cand, proxy in to_fetch))
+        cacheable = [rec for rec in fetched_rows if _is_cacheable_record(rec)]
+        if cacheable:
+            await run_store_call(store.put_url_cache, cacheable)
+        for fetched in fetched_rows:
+            records_by_norm[fetched.normalized_url] = fetched
+            if fetched.status == 'ok':
+                stats.links_fetched += 1
+            else:
+                stats.links_failed += 1
+    return records_by_norm
+
+
 async def enrich_feedback_evidence(
     feedback_rows: list[dict[str, Any]],
     *,
@@ -566,11 +636,11 @@ async def enrich_feedback_evidence(
     stats = EnrichmentStats()
     need_selection: list[tuple[Mapping[str, Any], list[CandidateUrl]]] = []
 
-    for row in feedback_rows:
-        candidates = extract_candidate_urls(row)
-        stats.links_considered += len(candidates)
-        if update.fetch_links and update.max_urls_per_item > 0 and update.max_link_fetches > 0 and http is not None:
+    if update.fetch_links and update.max_urls_per_item > 0 and update.max_link_fetches > 0 and http is not None:
+        for row in feedback_rows:
+            candidates = extract_candidate_urls(row)
             if _needs_url_enrichment(row, candidates):
+                stats.links_considered += len(candidates)
                 need_selection.append((row, candidates))
 
     selected_by_fb: dict[int, list[CandidateUrl]] = {}
@@ -592,47 +662,15 @@ async def enrich_feedback_evidence(
             if cand.normalized_url not in unique_selected:
                 unique_selected[cand.normalized_url] = (cand, proxy)
 
-    records_by_norm: dict[str, UrlCacheRecord] = {}
-    if unique_selected:
-        ttl = parse_duration(update.link_cache_ttl)
-        min_fetched = to_utc(now) - ttl
-        urls = [pair[0].url for pair in unique_selected.values()]
-        cached = await run_store_call(store.get_url_cache, urls, min_fetched_at=min_fetched)
-        # Ignore any legacy cached error entries so transient errors remain retryable.
-        records_by_norm = {norm: rec for norm, rec in cached.items() if rec.status != 'error'}
-        stats.links_cached = len(records_by_norm)
-
-        to_fetch = [
-            (norm, pair[0], pair[1])
-            for norm, pair in unique_selected.items()
-            if norm not in records_by_norm
-        ][:update.max_link_fetches]
-
-        if to_fetch and http is not None:
-            sem = asyncio.Semaphore(update.link_fetch_concurrency)
-
-            async def worker(cand: CandidateUrl, proxy: str | None) -> UrlCacheRecord:
-                async with sem:
-                    return await _fetch_one_url(
-                        cand.url,
-                        http=http,
-                        proxy=proxy,
-                        timeout=update.link_fetch_timeout,
-                        now=to_utc(now),
-                        check_public=check_public_hosts,
-                    )
-
-            fetched_rows = await asyncio.gather(*(worker(cand, proxy) for _, cand, proxy in to_fetch))
-            # Persist only non-error results ('ok' / 'empty') so transient fetch errors can recover.
-            cacheable = [rec for rec in fetched_rows if rec.status != 'error']
-            if cacheable:
-                await run_store_call(store.put_url_cache, cacheable)
-            for fetched in fetched_rows:
-                records_by_norm[fetched.normalized_url] = fetched
-                if fetched.status == 'ok':
-                    stats.links_fetched += 1
-                else:
-                    stats.links_failed += 1
+    records_by_norm = await _fetch_and_cache_urls(
+        unique_selected,
+        store=store,
+        http=http,
+        update=update,
+        now=now,
+        check_public_hosts=check_public_hosts,
+        stats=stats,
+    )
 
     enriched = [
         _project_evidence_record(

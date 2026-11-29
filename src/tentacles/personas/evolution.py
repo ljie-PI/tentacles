@@ -15,7 +15,7 @@ from typing import Any, TypeVar
 from tentacles.errors import ConfigError, UpstreamError
 from tentacles.llm.client import ChatModel
 from tentacles.llm.json import extract_json
-from tentacles.llm.retry import ModelHTTPError
+from tentacles.llm.retry import ModelHTTPError, PAYLOAD_REFUSED_STATUSES
 from tentacles.llm.types import UsageTotals
 from tentacles.personas.evidence import EnrichmentStats
 from tentacles.personas.models import (
@@ -30,13 +30,14 @@ from tentacles.text import truncate
 
 log = logging.getLogger(__name__)
 
-# Matches `pipelines/decision.py`: HTTP 400 and 413 are treated uniformly as payload-refused
-# signals eligible for halving/compaction retries.
-_REFUSED_STATUSES = {400, 413}
 _MIN_STAGE_OUTPUT_TOKENS = 512
 _MIN_VARIABLE_PAYLOAD_TOKENS = 400
 
 _T = TypeVar('_T')
+
+
+class _UnparseableStageOutput(UpstreamError):
+    """Raised when a stage returns truncated or malformed JSON eligible for split/compact retry."""
 
 # ---- Principle-driven prompts (no concrete domain examples) -----------------
 
@@ -141,7 +142,17 @@ def estimate_json_tokens(value: Any) -> int:
 
 
 def _is_payload_refused(exc: Exception) -> bool:
-    return isinstance(exc, ModelHTTPError) and exc.status in _REFUSED_STATUSES
+    return isinstance(exc, ModelHTTPError) and exc.status in PAYLOAD_REFUSED_STATUSES
+
+
+def _is_retryable_overload(exc: Exception) -> bool:
+    return _is_payload_refused(exc) or isinstance(exc, _UnparseableStageOutput)
+
+
+def _tighter_target(budget_tokens: int, current_tokens: int, *, divisor: int = 2,
+                    budget_floor: int = 180, current_floor: int = 120) -> int:
+    """Shared compaction target: strictly shrink relative to both stage budget and current size."""
+    return min(max(budget_tokens // max(divisor, 1), budget_floor), max(current_tokens // 2, current_floor))
 
 
 def _configured_output_limit(chat: ChatModel) -> int:
@@ -412,15 +423,15 @@ async def _halve_on_refused(
     compact_minimal: Callable[[list[_T]], list[_T] | None] | None = None,
     stage_label: str,
 ) -> list[dict[str, Any]]:
-    """Shared overflow-recovery driver: halve on HTTP 400/413, or compact when at minimal group size."""
+    """Shared overload-recovery driver: halve on HTTP 400/413 or truncated JSON, or compact at min size."""
     try:
         return await run_once(items)
     except UpstreamError as exc:
-        if not _is_payload_refused(exc):
+        if not _is_retryable_overload(exc):
             raise
         if len(items) > min_split_size:
             mid = len(items) // 2
-            log.info('persona %s group (%d items) refused (%s); splitting into %d + %d',
+            log.info('persona %s group (%d items) overloaded (%s); splitting into %d + %d',
                      stage_label, len(items), type(exc).__name__, mid, len(items) - mid)
             left = await _halve_on_refused(
                 items[:mid], min_split_size=min_split_size, run_once=run_once,
@@ -434,7 +445,7 @@ async def _halve_on_refused(
         if compact_minimal is not None:
             compacted = compact_minimal(items)
             if compacted is not None and compacted != items:
-                log.info('persona %s minimal group (%d items) refused; retrying compacted payload',
+                log.info('persona %s minimal group (%d items) overloaded; retrying compacted payload',
                          stage_label, len(items))
                 return await run_once(compacted)
         raise
@@ -461,7 +472,7 @@ async def _analyze_batch_adaptive(
         try:
             return [_parse_analysis_payload(extract_json(result.text), allowed_ids)]
         except ValueError:
-            raise UpstreamError('invalid persona analysis output; persona unchanged') from None
+            raise _UnparseableStageOutput('invalid persona analysis output; persona unchanged') from None
 
     def compact_single(subset: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
         return [_shrink_evidence_item(subset[0], 350)]
@@ -497,11 +508,11 @@ async def _reduce_group_adaptive(
         try:
             return [_parse_analysis_payload(extract_json(result.text), allowed_ids)]
         except ValueError:
-            raise UpstreamError('invalid persona reduce output; persona unchanged') from None
+            raise _UnparseableStageOutput('invalid persona reduce output; persona unchanged') from None
 
     def compact_pair(subset: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
         current_tokens = max((estimate_json_tokens(rep) for rep in subset), default=0)
-        target = min(max(budget_tokens // max(len(subset) * 2, 2), 180), max(current_tokens // 2, 120))
+        target = _tighter_target(budget_tokens, current_tokens, divisor=max(len(subset) * 2, 2), budget_floor=180)
         return [_compact_analysis_report(rep, target) for rep in subset]
 
     return await _halve_on_refused(
@@ -681,7 +692,7 @@ async def run_evolution_pipeline(
     except UpstreamError as exc:
         if _is_payload_refused(exc):
             current_tokens = estimate_json_tokens(analysis_for_synth)
-            tighter_target = min(max(synth_analysis_budget // 2, 200), max(current_tokens // 2, 120))
+            tighter_target = _tighter_target(synth_analysis_budget, current_tokens, divisor=2, budget_floor=200)
             tighter_analysis = _compact_analysis_report(analysis_for_synth, tighter_target)
             if tighter_analysis != analysis_for_synth:
                 log.info('persona synthesis refused (%s); retrying with compacted analysis', type(exc).__name__)

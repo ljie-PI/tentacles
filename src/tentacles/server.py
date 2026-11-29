@@ -29,11 +29,12 @@ from tentacles.timeutil import utcnow
 
 
 def create_app(config: AppConfig, *, transport: httpx.AsyncBaseTransport | None = None,
-               clock: Callable[[], datetime] = utcnow, imap_factory: ImapFactory = connect_imap) -> FastAPI:
+               clock: Callable[[], datetime] = utcnow, imap_factory: ImapFactory = connect_imap,
+               check_public_hosts: bool = True) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         svc = TentaclesService(config, Store(config.db_path), transport=transport, clock=clock,
-                               imap_factory=imap_factory)
+                               imap_factory=imap_factory, check_public_hosts=check_public_hosts)
         app.state.service = svc
         stop = asyncio.Event()
         app.state.scheduler_loop = SchedulerLoopView(enabled=config.server.scheduler,

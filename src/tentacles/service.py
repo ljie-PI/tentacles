@@ -75,11 +75,12 @@ class TentaclesService:
              transport: httpx.AsyncBaseTransport | None = None,
              env: Mapping[str, str] | None = None,
              clock: Callable[[], datetime] = utcnow, snapshot: bool = False,
-             imap_factory: ImapFactory = connect_imap) -> "TentaclesService":
+             imap_factory: ImapFactory = connect_imap,
+             check_public_hosts: bool = True) -> "TentaclesService":
         """Open normally, or isolate all initialization and writes in an in-memory snapshot."""
         config = load_config(config_path, env=env)
         return cls(config, Store(config.db_path, snapshot=snapshot), transport=transport, clock=clock,
-                   imap_factory=imap_factory)
+                   imap_factory=imap_factory, check_public_hosts=check_public_hosts)
 
     async def aclose(self) -> None:
         try:

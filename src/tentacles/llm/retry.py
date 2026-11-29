@@ -13,6 +13,11 @@ from tentacles.errors import UpstreamError
 from tentacles.timeutil import to_utc
 
 
+# Shared across decision batching and Persona evolution: upstream statuses that signal
+# a refused/oversized payload eligible for halving or compaction retries.
+PAYLOAD_REFUSED_STATUSES: frozenset[int] = frozenset({400, 413})
+
+
 class ModelHTTPError(UpstreamError):
     def __init__(self, message: str, status: int, retry_after: float | None):
         super().__init__(message)
